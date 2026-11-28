@@ -8,7 +8,7 @@
 // explain *why*. These handlers are the seam where a real FastAPI / vision
 // backend would later be swapped in — the client contract would not change.
 
-import { defineAction, z, type ActionsModule, type Ctx, type SpaceDb } from "@hatch/space-sdk";
+import { defineAction, z, type ActionsModule, type Ctx, type SpaceDb } from "./runtime";
 import { and, desc, eq, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 

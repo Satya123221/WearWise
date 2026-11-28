@@ -8,20 +8,61 @@ Snap & Style, Buy-or-Skip with duplicate detection and What-If simulation,
 wardrobe gap analysis, Smart Shopping, Weather Stylist, Pack Smart and
 Ask WearWise all read and write the same underlying data.
 
-## Run it
+## Run it — standalone (no Muse runtime needed)
 
-This is a Muse web artifact (TypeScript space):
+This is a standalone Bun + React + SQLite app. It runs on its own
+server — no Muse hosting, no `@hatch/space-sdk`, no API keys.
+
+```bash
+bun install          # installs React, Drizzle, zod, Tailwind, …
+bun run typecheck    # client + server, strict TypeScript
+bun run build        # builds the server bundle + the client bundle
+bun run start        # runs migrations, serves on http://localhost:3000
+```
+
+Then open <http://localhost:3000> and sign in (or use the one-tap
+demo account). For development: `bun run dev` builds the client once
+and restarts the server on file changes.
 
 - `client/` — React client (`client/src/App.tsx` is the shell; shared models
   in `client/src/models/`, the central store in `client/src/store/`,
-  services in `client/src/services/`)
+  services in `client/src/services/`). It talks to the server with plain
+  `fetch` POSTs to `/api/actions` (`client/src/api.ts`).
 - `server/src/actions.ts` — typed server actions; all intelligence lives here
-  and computes from the user's real wardrobe rows
+  and computes from the user's real wardrobe rows.
+- `server/src/server.ts` — the Bun HTTP server: serves the built client,
+  dispatches `/api/actions`, serves uploaded photos at `/photos/*`.
+- `server/src/runtime.ts` — the standalone runtime (database, migrations,
+  disk-backed photo storage) that replaced the Muse hosting SDK.
 - `server/src/schema.ts` — database schema (profiles, wardrobe_items,
-  saved_outfits, buy_analyses, feedback)
-- `drizzle/` — SQL migrations
+  saved_outfits, buy_analyses, feedback, sessions, loans, …)
+- `drizzle/` — SQL migrations 0001–0012, run automatically on startup.
 
-No environment variables or API keys are required (see `.env.example`).
+Data lives in `data/` (created on first start; git-ignored):
+`data/wearwise.db` is the SQLite database, `data/photos/` holds uploaded
+wardrobe photos. Override with `WEARWISE_DATA_DIR`, and the port with
+`PORT` (default 3000). No environment variables or API keys are required
+(see `.env.example`).
+
+### Deploy it
+
+Any host that can run a long-lived Bun process with a persistent disk
+works — a small VPS, Railway, Render or Fly.io. The recipe is the same
+everywhere:
+
+1. Copy this folder to the host (or deploy from the GitHub repo).
+2. `bun install && bun run build`
+3. `PORT=3000 bun run start` (or `bun server/dist/server.js`), behind
+   HTTPS (a reverse proxy such as Caddy or nginx, or the platform's
+   built-in TLS). Point your domain at it.
+4. Back up `data/` — it holds every account and photo. SQLite is a
+   single file, so a nightly file copy is a valid backup.
+
+What this does **not** include: no domain, no Search Console / sitemap
+submission, and no public hosting — those are separate steps once a
+domain exists. The app's public homepage is the only part Google can
+index; the wardrobe, stylist and dashboard stay behind login, as with
+any account-based app.
 
 ## Architecture
 
@@ -100,10 +141,11 @@ derived from the wardrobe rows, never stored as frozen counters.
   accounts (PBKDF2-hashed server-side) with server sessions — every
   user-scoped action requires a live session matching the account, so
   rows can't be reached by guessing an id. The one-tap demo account
-  stays passwordless and shared. Still open before a public launch:
-  login rate limiting, password reset, true account deletion — see
-  **AUDIT.md** for the full senior technical audit
-  (health scores, AI capability matrix, ranked issues, fix order).
+  stays passwordless and shared. Login rate limiting is fixed
+  (AUDIT issue 10, 2026-11-21). Still open before a public launch:
+  password reset and true account deletion — see **AUDIT.md** for the
+  full senior technical audit (health scores, AI capability matrix,
+  ranked issues, fix order).
 
 
 ---
@@ -141,13 +183,13 @@ or unzip over a fresh clone for a clean match.
 
 ## Running the code
 
-WearWise is built as a Muse TypeScript web artifact (Bun + React +
-server actions + Drizzle/SQLite):
+WearWise is a standalone Bun + React app (see "Run it" above):
 
 ```bash
 bun install
 bun run typecheck   # client + server, strict TypeScript
-bun run build       # builds server actions and the client bundle
+bun run build       # builds the server bundle and the client bundle
+bun run start       # migrations, then serves on http://localhost:3000
 ```
 
 - `client/` — React client. `client/src/App.tsx` is the shell; shared
@@ -169,8 +211,8 @@ bun run build       # builds server actions and the client bundle
   never reveals whether an account exists. Uploaded wardrobe photos
   are stored here too (since 2026-11-28): the client downscales each
   photo to at most 1200px, the server verifies it is a real image and
-  stores it in blob storage under a per-account key recorded on the
-  wardrobe row (`photo_blob_key`); photos can be replaced or removed
+  stores it on disk under `data/photos/` with an unguessable key
+  recorded on the wardrobe row (`photo_blob_key`); photos can be replaced or removed
   when editing an item, are deleted with the item, and are covered by
   Export / Delete My Data. The upload scan itself is still only a
   starting guess the user corrects — it is not real photo recognition.
@@ -193,11 +235,12 @@ bun run build       # builds server actions and the client bundle
   existing rows).
 - No API keys or environment variables are needed (see `.env.example`).
 
-Note: the client talks to the server actions through
-`@hatch/space-sdk`, Muse's hosting SDK. Running WearWise fully
-standalone outside Muse means replacing that thin RPC client
-(`client/src/api.ts`) and the action host with your own HTTP server —
-the action functions, models and UI need no changes. See `AUDIT.md`
-(Security 7/10) for what is still open before a public launch:
-password reset, true account deletion, and observability/logging
-beyond the login rate limiting fixed in an earlier version.
+Note: this standalone build replaced the Muse hosting SDK with its own
+runtime — the client talks to the server over plain `fetch` POSTs to
+`/api/actions` (`client/src/api.ts`), and `server/src/runtime.ts`
+provides the database (Drizzle + SQLite in `data/wearwise.db`) and
+disk-backed photo storage. The action functions, models and UI are
+unchanged. See `AUDIT.md` (Security 7/10) for what is still open
+before a public launch: password reset, true account deletion, and
+observability/logging beyond the login rate limiting fixed in an
+earlier version.

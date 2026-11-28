@@ -1,9 +1,65 @@
-import { spaceQueryClient } from "@hatch/space-sdk/client";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Component, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
+
+/* Standalone QueryClient (replaces the SDK's shared `spaceQueryClient`).
+   Conservative defaults: queries retry 3 times with backoff, stay fresh
+   for 30s, and do not refetch on window focus. */
+const NOTICE_ID = "wearwise-failure-notice";
+function showFailureNotice(error: unknown): void {
+  if (typeof document === "undefined" || document.body === null) return;
+  const message =
+    error instanceof Error && error.message ? error.message : "Something went wrong. Please try again.";
+  let notice = document.getElementById(NOTICE_ID);
+  if (notice === null) {
+    notice = document.createElement("div");
+    notice.id = NOTICE_ID;
+    notice.setAttribute("role", "alert");
+    Object.assign(notice.style, {
+      position: "fixed",
+      left: "16px",
+      right: "16px",
+      bottom: "calc(16px + env(safe-area-inset-bottom, 0px))",
+      width: "fit-content",
+      maxWidth: "480px",
+      marginInline: "auto",
+      pointerEvents: "none",
+      padding: "12px 16px",
+      borderRadius: "12px",
+      background: "var(--text, #1c1c1e)",
+      color: "var(--bg, #ffffff)",
+      font: "500 15px/1.4 system-ui, -apple-system, sans-serif",
+      whiteSpace: "pre-line",
+      boxShadow: "0 6px 24px rgba(0, 0, 0, 0.2)",
+      zIndex: "2147483647",
+    });
+    document.body.appendChild(notice);
+  }
+  notice.textContent = message;
+  window.setTimeout(() => notice?.remove(), 6000);
+}
+
+const queryClient = new QueryClient({
+  mutationCache: new MutationCache({
+    onError: (error, _variables, _context, mutation) => {
+      // A mutation with no `onError` of its own would otherwise fail
+      // silently — show its readable message at the bottom of the page.
+      if (mutation.options.onError === undefined && mutation.options.onSettled === undefined) {
+        showFailureNotice(error);
+      }
+    },
+  }),
+  defaultOptions: {
+    queries: {
+      retry: 3,
+      retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 30_000),
+      staleTime: 30_000,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
 
 /* Last-resort error boundary: if anything throws while the app renders
    (a blocked-storage webview, a bad persisted value, a runtime quirk),
@@ -53,16 +109,14 @@ if (!rootEl) {
   throw new Error("missing generated space root element");
 }
 
-// If you edit this file: keep `<QueryClientProvider client={spaceQueryClient}>`
-// wrapping the app (every space shares the SDK's QueryClient), and keep
-// BOTH the `hatch-space-root` class AND the `data-hatch-space-root`
-// attribute on the outer div. The SDK styles select on
-// `.hatch-space-root[data-hatch-space-root]` to apply mobile safe-area
-// insets (notches, gesture bars, etc.), correct viewport sizing, and the
-// hosting header/chrome offsets — dropping either breaks layout silently.
+// Keep `<QueryClientProvider client={queryClient}>` wrapping the app,
+// and keep BOTH the `hatch-space-root` class AND the
+// `data-hatch-space-root` attribute on the outer div (the theme's
+// safe-area styling selects on them) — dropping either breaks layout
+// silently.
 createRoot(rootEl).render(
   <StrictMode>
-    <QueryClientProvider client={spaceQueryClient}>
+    <QueryClientProvider client={queryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
         <AppErrorBoundary>
           <App />

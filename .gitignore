@@ -14,3 +14,4 @@ app.db-wal
 .env.local
 *.log
 .DS_Store
+data/

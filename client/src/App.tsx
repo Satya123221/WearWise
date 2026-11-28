@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import { actionFields } from "./fields.macro" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, getSessionToken, setSessionToken, type ApiResponse } from "./api";
 

@@ -1,23 +1,28 @@
-# Building this web artifact
+# Building this app (standalone)
 
-This directory is a web artifact — a TypeScript space: a React client in
-`client/`, server actions in `server/src/actions.ts`, the schema in
-`server/src/schema.ts`, and Drizzle SQL migrations in `drizzle/` (see
-`space.json` for its runtime and slug).
+This directory is the **standalone** copy of WearWise — it no longer runs
+as a Muse web artifact. There is no `space.json` and no
+`~/workspace/ts-spaces/<slug>/app.db` here. Do not follow the old
+artifact instructions for this folder.
 
-Build, audit, and ship it only through the web-artifact tools your builder
-instructions describe. Do not hand-edit the built bundle under
-`~/workspace/ts-spaces/<slug>/.space-build/`, and do not `bun run build`:
-neither publishes the artifact.
+Build and run it with Bun:
 
-If you are not the builder subagent (for example, the main assistant landed
-here), do not build from this directory. List the existing artifacts and
-request a change by describing the edit — that spawns a builder to do the
-work.
+```bash
+bun install
+bun run typecheck   # client + server, strict TypeScript
+bun run build       # builds server/dist/server.js + client/dist/
+bun run start       # runs migrations, serves on http://localhost:3000
+```
 
-## This artifact's data
+- Client: `client/` (React 19). Server: `server/src/server.ts` (Bun HTTP
+  server, `POST /api/actions`, photos at `/photos/*`) and
+  `server/src/actions.ts` (typed actions). The Muse hosting SDK was
+  replaced by the local runtime in `server/src/runtime.ts`
+  (Drizzle + SQLite, disk-backed photo storage).
 
-This artifact's data lives in `~/workspace/ts-spaces/<slug>/app.db`, managed by
-the app. If you are the main agent, follow your own Artifacts instructions for
-reading and changing a web artifact's records. Do not run sqlite or scripts
-against `~/workspace/ts-spaces/<slug>/app.db`.
+## This app's data
+
+Data lives in `data/` (created on first start; git-ignored):
+`data/wearwise.db` (SQLite, migrations in `drizzle/`) and
+`data/photos/` (uploaded wardrobe photos). Override the location with
+`WEARWISE_DATA_DIR`. Back up `data/` — it holds every account and photo.
