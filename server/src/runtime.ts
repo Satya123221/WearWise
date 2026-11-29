@@ -1,5 +1,5 @@
 // Standalone runtime — the local replacement for `@hatch/space-sdk`.
-// The WearWise actions were written against the SDK's portable contract:
+// The Vesh actions were written against the SDK's portable contract:
 //   - `defineAction({ request, response, handler })`
 //   - `ctx.db<T>()` returning a Drizzle DB
 //   - `ctx.blobs.{put, getUrl, delete, head, list}`
@@ -8,7 +8,7 @@
 // This file provides exactly that contract on top of Bun + SQLite +
 // disk-backed photo storage, with no Muse runtime involved.
 //
-// Nothing here is WearWise-specific: it is the seam a future host
+// Nothing here is Vesh-specific: it is the seam a future host
 // (or a different database/blob backend) would replace.
 
 import { mkdirSync } from "node:fs";
@@ -247,7 +247,7 @@ export interface Runtime {
 
 /**
  * Open (creating if needed) the SQLite database at
- * `<dataDir>/wearwise.db` and run the Drizzle migrations in
+ * `<dataDir>/vesh.db` and run the Drizzle migrations in
  * `<rootDir>/drizzle` (0001–0012). Photo bytes live in
  * `<dataDir>/photos/`, keyed exactly as before.
  */
@@ -259,7 +259,7 @@ export function createRuntime(options: {
   const dataDir = options.dataDir ? resolve(options.dataDir) : join(rootDir, "data");
   const photosDir = join(dataDir, "photos");
   mkdirSync(photosDir, { recursive: true });
-  const dbPath = join(dataDir, "wearwise.db");
+  const dbPath = join(dataDir, "vesh.db");
 
   const sqlite = new Database(dbPath);
   const db = drizzle(sqlite);
@@ -276,7 +276,7 @@ export function createRuntime(options: {
     blobs,
     createCtx(): Ctx {
       return {
-        slug: "wearwise",
+        slug: "vesh",
         invocationId: crypto.randomUUID(),
         spaceDir: rootDir,
         db: <TSchema extends Record<string, unknown> = Record<string, never>>() =>

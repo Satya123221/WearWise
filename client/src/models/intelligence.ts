@@ -1,4 +1,4 @@
-/* WearWise Intelligence Layer — shared vocabulary (§1–§11 of the
+/* Vesh Intelligence Layer — shared vocabulary (§1–§11 of the
    intelligence brief). Every AI feature speaks through these types:
    a Recommendation always carries score + confidence + reasons, the
    Preference Engine speaks in 0–1 weights, and AI Memory is a small,

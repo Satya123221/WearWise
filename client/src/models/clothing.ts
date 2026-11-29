@@ -1,6 +1,6 @@
 /* ClothingItem — the central wardrobe model (brief §2, §3).
    Every feature (stylist, generator, Snap & Style, Buy/Skip, duplicates,
-   gaps, Smart Shop, Style DNA, analytics, packing, Ask WearWise) reads
+   gaps, Smart Shop, Style DNA, analytics, packing, Ask Vesh) reads
    this one shape, adapted once from the server's item contract in
    services/mappers.ts. Outfits reference these by `id` only. */
 

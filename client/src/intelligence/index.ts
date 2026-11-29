@@ -1,4 +1,4 @@
-/* WearWise Intelligence Layer — one entry point (§1, §2).
+/* Vesh Intelligence Layer — one entry point (§1, §2).
    Context → Style → Preference → Recommendation → Scoring →
    Confidence + Explanation → Feedback → Personalization → loop.
    Server-side mirrors live in server/src/actions.ts (the durable

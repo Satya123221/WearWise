@@ -1,6 +1,6 @@
 # Building this app (standalone)
 
-This directory is the **standalone** copy of WearWise — it no longer runs
+This directory is the **standalone** copy of Vesh — it no longer runs
 as a Muse web artifact. There is no `space.json` and no
 `~/workspace/ts-spaces/<slug>/app.db` here. Do not follow the old
 artifact instructions for this folder.
@@ -23,6 +23,6 @@ bun run start       # runs migrations, serves on http://localhost:3000
 ## This app's data
 
 Data lives in `data/` (created on first start; git-ignored):
-`data/wearwise.db` (SQLite, migrations in `drizzle/`) and
+`data/vesh.db` (SQLite, migrations in `drizzle/`) and
 `data/photos/` (uploaded wardrobe photos). Override the location with
 `WEARWISE_DATA_DIR`. Back up `data/` — it holds every account and photo.

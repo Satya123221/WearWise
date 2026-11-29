@@ -1,4 +1,4 @@
-/* Selectors — every derived number in WearWise is computed here, from
+/* Selectors — every derived number in Vesh is computed here, from
    the central wardrobe state, never stored or maintained by hand
    (brief §11, §21). Pure functions: same input → same output, so the
    dashboard, analytics, shop and profile can never disagree.

@@ -21,7 +21,7 @@ export interface Product {
   source: string; // retailer / feed name
   productUrl: string;
   rating: number | null; // null = not rated by the source
-  /** WearWise compatibility score vs the user's wardrobe, 0–100. */
+  /** Vesh compatibility score vs the user's wardrobe, 0–100. */
   match: number | null;
   note: string;
 }

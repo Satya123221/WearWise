@@ -1,4 +1,4 @@
-// WearWise server actions — the "AI service layer".
+// Vesh server actions — the "AI service layer".
 //
 // Every intelligence feature the brief asks for (analyzeClothing,
 // generateOutfit, analyzePurchase, calculateWardrobeMatch, getStyleProfile,
@@ -462,7 +462,7 @@ function buildOutfit(
     matchScore: total,
     explanation: chosen.length
       ? `Built around ${names}. The palette stays in your proven neutrals, the formality lands right for ${occasion.toLowerCase()}, and every piece suits ${weather.toLowerCase()} weather.`
-      : "Add a few more pieces to your wardrobe and WearWise can style complete outfits.",
+      : "Add a few more pieces to your wardrobe and Vesh can style complete outfits.",
     factors,
   };
 }
@@ -490,7 +490,7 @@ function scoreOutfitItems(
     matchScore: total,
     explanation: chosen.length
       ? `Built around ${names}. The palette stays in your proven neutrals, the formality lands right for ${occasion.toLowerCase()}, and every piece suits ${weather.toLowerCase()} weather.`
-      : "Add a few more pieces to your wardrobe and WearWise can style complete outfits.",
+      : "Add a few more pieces to your wardrobe and Vesh can style complete outfits.",
     factors,
   };
 }
@@ -532,7 +532,7 @@ function buildAnchoredOutfit(
   return scoreOutfitItems(chosen, occasion, weather, style);
 }
 
-/* Wardrobe gap analysis shared by the Analytics page and Ask WearWise:
+/* Wardrobe gap analysis shared by the Analytics page and Ask Vesh:
    a gap is only claimed when the wardrobe genuinely lacks the piece,
    and potential combinations are counted from real owned items. */
 function computeGaps(items: ItemOut[]): Array<{ title: string; reason: string; potentialCombos: number; slot: string; category: string }> {
@@ -941,7 +941,7 @@ const REAL_CATALOG: RealProduct[] = [
   { id: "r12", brand: "Adidas", retailer: "Decathlon India", productUrl: "https://www.decathlon.in/p/1000005678/adidas-ultrarun-5-men-running-shoes-white", name: "Ultrarun 5 Running Shoes — White", price: 6019, mrp: null, color: "White", colorHex: "#f2f0eb", category: "Running Shoes", slot: "shoes", style: "Sporty", imageKey: null, note: "A white runner — your Nike and Adidas runners are both black." },
   { id: "r13", brand: "Levi's", retailer: "Nykaa Man", productUrl: "https://www.nykaaman.com/levi-s-mens-511-dark-blue-slim-fit-mid-rise-selvedge-jeans/p/24041366?ptype=product&skuId=24040809", name: "511 Selvedge Jeans — Dark Blue", price: 5599, mrp: null, color: "Blue", colorHex: "#2c4460", category: "Jeans", slot: "bottom", style: "Casual", imageKey: null, note: "Selvedge upgrade on your 511s — the connoisseur version of jeans you already love." },
   { id: "r14", brand: "House of Kari", retailer: "House of Kari", productUrl: "https://houseofkari.in/products/cotton-arri-work-kurta-for-men-brown-hk-km8brown?variant=44717058982064&utm_medium=feed&utm_campaign=meta_catalog&utm_content=product_card", name: "Cotton Aari Work Kurta — Brown", price: 2299, mrp: null, color: "Brown", colorHex: "#6d4a2f", category: "Kurta", slot: "ethnic", style: "Traditional", imageKey: null, note: "Hand-embroidered Kashmiri aari work — craft detail none of your kurtas have." },
-  { id: "r15", brand: "Allen Solly", retailer: "Allen Solly", productUrl: "https://allensolly.abfrl.in/p/men-brown-genericfit-check-formal-blazer-40087308.html", name: "Check Tweed Formal Blazer — Brown", price: 9789, mrp: 10999, color: "Brown", colorHex: "#6d4a2f", category: "Blazer", slot: "outerwear", style: "Classic", imageKey: null, note: "A statement tweed — premium price, so WearWise weighs it against your 3 existing blazers." },
+  { id: "r15", brand: "Allen Solly", retailer: "Allen Solly", productUrl: "https://allensolly.abfrl.in/p/men-brown-genericfit-check-formal-blazer-40087308.html", name: "Check Tweed Formal Blazer — Brown", price: 9789, mrp: 10999, color: "Brown", colorHex: "#6d4a2f", category: "Blazer", slot: "outerwear", style: "Classic", imageKey: null, note: "A statement tweed — premium price, so Vesh weighs it against your 3 existing blazers." },
   { id: "r16", brand: "Spykar", retailer: "Ajio", productUrl: "https://www.ajio.com/spykar-men-typographic-print-slim-fit-hoodie/p/442192436_brown?&linkcohort=premium", name: "Typographic Print Hoodie — Brown", price: 3299, mrp: null, color: "Brown", colorHex: "#7a5c3e", category: "Hoodie", slot: "top", style: "Casual", imageKey: null, note: "You own no hoodie at all — this fills a real winter gap." },
   { id: "r17", brand: "Diwas by Manyavar", retailer: "Ajio", productUrl: "https://ajio.com/diwas-by-manyavar-men-patterned-regular-fit-kurta/p/469773125_white", name: "Patterned Regular Fit Kurta — White", price: 1499, mrp: null, color: "White", colorHex: "#f4f1ea", category: "Kurta", slot: "ethnic", style: "Traditional", imageKey: null, note: "A white festive staple — the most versatile kurta colour, and you don't own one." },
   { id: "r18", brand: "Nobero", retailer: "Nykaa Man", productUrl: "https://www.nykaaman.com/nobero-red-men-original-v1-oversized-t-shirt/p/27405540?ptype=product&skuId=27405518", name: "Original V1 Oversized T-Shirt — Red", price: 999, mrp: 2899, color: "Red", colorHex: "#a33327", category: "T-Shirt", slot: "top", style: "Streetwear", imageKey: "blacktee", note: "A bold colour pop for your oversized-tee rotation — you own blue and black, not red." },
@@ -949,7 +949,7 @@ const REAL_CATALOG: RealProduct[] = [
 
 /* Brand directory — the major clothing brands that exist and sell in
    India, grouped the way shoppers actually think about them. Brands
-   with products in WearWise today carry a live productCount; the rest
+   with products in Vesh today carry a live productCount; the rest
    are listed so the directory is honest about the full landscape. */
 const BRAND_DIRECTORY: Array<{ name: string; group: string; origin: string; knownFor: string }> = [
   { name: "Nike", group: "Sportswear", origin: "USA", knownFor: "Sneakers & athletic wear" },
@@ -1020,7 +1020,7 @@ const BRAND_DIRECTORY: Array<{ name: string; group: string; origin: string; know
 /* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
-/* WearWise Intelligence Layer (server engines)                        */
+/* Vesh Intelligence Layer (server engines)                        */
 /*                                                                     */
 /* The durable half of the intelligence layer: these pure helpers run  */
 /* over the user's real rows (wardrobe + feedback + saved outfits +    */
@@ -1347,7 +1347,7 @@ async function needsRealUpgradeFor(db: Db, profileId: number): Promise<boolean> 
    (migration 0008 defaults existing rows to "password"), so it is
    recognised by email as well as by provider — password login must
    never claim it, and demoLogin re-normalises its row on every use. */
-const DEMO_EMAIL = "satyajeet@demo.wearwise";
+const DEMO_EMAIL = "satyajeet@demo.vesh";
 
 const authResponse = z.object({
   profile: profileSchema,
@@ -1359,7 +1359,7 @@ const authResponse = z.object({
 
 export const Actions = {
   register: defineAction({
-    description: "Creates a WearWise account with an email + password (PBKDF2-hashed server-side), seeds the real branded wardrobe, and returns a profile plus a server session token.",
+    description: "Creates a Vesh account with an email + password (PBKDF2-hashed server-side), seeds the real branded wardrobe, and returns a profile plus a server session token.",
     request: z.object({
       name: z.string().min(1).max(80),
       email: z.string().email().max(120),
@@ -1772,7 +1772,7 @@ export const Actions = {
          doesn't exist. With an empty/partial wardrobe the reasons must
          say what's missing, not claim the formality "lands right". */
       if (outfit.items.length === 0) {
-        reasons.push("Your wardrobe has no pieces WearWise can style yet — add a top, a bottom and shoes to unlock full outfits");
+        reasons.push("Your wardrobe has no pieces Vesh can style yet — add a top, a bottom and shoes to unlock full outfits");
         return { outfit, confidence, reasons };
       }
       if (topFactor && topFactor.score >= 70) reasons.push(`${topFactor.label} is strong here (${topFactor.score}/100)`);
@@ -2326,7 +2326,7 @@ export const Actions = {
           : `${Math.round(neutralShare * 100)}% of your wardrobe is neutral-toned — that's the base your outfits build on.`,
         fb.length > 0
           ? `Learned from ${fb.length} of your choices so far — every outfit you wear or save sharpens this.`
-          : "Wear an outfit or save one, and WearWise starts learning from the choice.",
+          : "Wear an outfit or save one, and Vesh starts learning from the choice.",
       ];
       return {
         styles,
@@ -2363,7 +2363,7 @@ export const Actions = {
       const names = outfit.items.slice(0, 2).map((i) => `your ${i.name.toLowerCase()}`).join(" with ");
       const advice = outfit.items.length
         ? `It's warm today, so skip the heavy jacket. ${names.charAt(0).toUpperCase() + names.slice(1)} would work well — light layers, breathable fabrics, and only a ${weather.rainChance}% chance of rain.`
-        : "It's warm today — add a few light pieces to your wardrobe and WearWise will style the day for you.";
+        : "It's warm today — add a few light pieces to your wardrobe and Vesh will style the day for you.";
       return { weather: { ...weather, advice }, outfit };
     },
   }),
@@ -2745,7 +2745,7 @@ export const Actions = {
   }),
 
   recordFeedback: defineAction({
-    description: "Personalization Engine: stores outfit feedback (love / good / unsure / not my style) so WearWise learns the user's taste.",
+    description: "Personalization Engine: stores outfit feedback (love / good / unsure / not my style) so Vesh learns the user's taste.",
     request: z.object({
       ...authFields,
       rating: z.enum(["love", "good", "unsure", "not"]),
@@ -2767,8 +2767,8 @@ export const Actions = {
       for (const s of lovedStyles) styleCounts.set(s, (styleCounts.get(s) ?? 0) + 1);
       const topLoved = [...styleCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
       const learnedNote = topLoved
-        ? `Your highest-rated looks lean ${topLoved} — WearWise now weights ${topLoved} pieces higher when it styles you. (${fb.length} learning signals so far.)`
-        : `Noted — ${fb.length} learning signal${fb.length === 1 ? "" : "s"} so far. Love a look and WearWise starts weighting that style higher.`;
+        ? `Your highest-rated looks lean ${topLoved} — Vesh now weights ${topLoved} pieces higher when it styles you. (${fb.length} learning signals so far.)`
+        : `Noted — ${fb.length} learning signal${fb.length === 1 ? "" : "s"} so far. Love a look and Vesh starts weighting that style higher.`;
       ctx.invalidateQueries();
       return { ok: true, learnedNote, feedbackCount: fb.length };
     },
@@ -3157,7 +3157,7 @@ export const Actions = {
       const outfit = buildOutfit(items, args.occasion, w.engine, args.style, Math.floor(now() / DAY) % 97);
       const note = outfit.items.length
         ? `${w.advice} Laid out tonight so tomorrow starts dressed: ${outfit.items.map((i) => i.name.toLowerCase()).join(" + ")}.`
-        : "Add a few core pieces to your wardrobe and WearWise can lay tomorrow out for you.";
+        : "Add a few core pieces to your wardrobe and Vesh can lay tomorrow out for you.";
       await db.delete(schema.tomorrowPlans)
         .where(and(eq(schema.tomorrowPlans.userId, userId), eq(schema.tomorrowPlans.planDate, date)));
       await db.insert(schema.tomorrowPlans).values({
@@ -3365,7 +3365,7 @@ export const Actions = {
       const dueDate = due.toISOString().slice(0, 10);
       return {
         ok: true, dueDate,
-        message: `Lent — your ${item.name.toLowerCase()} is with ${args.borrower.trim()} until ${due.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}. WearWise will flag it here the moment it's due.`,
+        message: `Lent — your ${item.name.toLowerCase()} is with ${args.borrower.trim()} until ${due.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}. Vesh will flag it here the moment it's due.`,
       };
     },
   }),
@@ -3835,13 +3835,13 @@ export const Actions = {
         rupeesSaved,
         rewearsPerReplacement: REWEARS_PER_REPLACEMENT,
         topContributors: [...per].sort((a, b) => b.rewears - a.rewears).slice(0, 5),
-        method: `Every wear after a piece's first counts as a rewear. WearWise estimates one avoided replacement for every ${REWEARS_PER_REPLACEMENT} rewears of a piece; producing one replacement garment takes roughly 2,700 litres of water and 7 kg of CO₂, and the ₹ saved is that piece's own price. The impact figures are estimates built on your real wear counts — the counts themselves are exact.`,
+        method: `Every wear after a piece's first counts as a rewear. Vesh estimates one avoided replacement for every ${REWEARS_PER_REPLACEMENT} rewears of a piece; producing one replacement garment takes roughly 2,700 litres of water and 7 kg of CO₂, and the ₹ saved is that piece's own price. The impact figures are estimates built on your real wear counts — the counts themselves are exact.`,
       };
     },
   }),
 
   askWearWise: defineAction({
-    description: "Ask WearWise command center: answers natural questions (what to wear, packing, gaps, duplicates, buying) from the user's real wardrobe data.",
+    description: "Ask Vesh command center: answers natural questions (what to wear, packing, gaps, duplicates, buying) from the user's real wardrobe data.",
     request: z.object({ ...authFields, question: z.string().min(1).max(300), seed: z.number().int().min(0).default(0) }),
     response: z.object({ answer: z.string(), outfit: outfitSchema.nullable(), goto: z.string().nullable() }),
     async handler(ctx, args) {
@@ -3933,7 +3933,7 @@ export const Actions = {
       }
       if (q.includes("confidence") || q.includes("how sure") || q.includes("preferences") || q.includes("what have you learned") || q.includes("ai memory")) {
         return {
-          answer: "Everything WearWise has learned about your taste — preferred colours, fits, styles, and the weights behind them — is in the Intelligence hub under AI Memory & Preferences. Every outfit also ships with a confidence score based on how much data backs it.",
+          answer: "Everything Vesh has learned about your taste — preferred colours, fits, styles, and the weights behind them — is in the Intelligence hub under AI Memory & Preferences. Every outfit also ships with a confidence score based on how much data backs it.",
           outfit: null, goto: "intelligence",
         };
       }
@@ -4348,7 +4348,7 @@ export const Actions = {
       }
       const generatedAt = new Date().toISOString();
       const bundle = JSON.stringify({
-        exportedFrom: "WearWise",
+        exportedFrom: "Vesh",
         generatedAt,
         profile: profileRows[0] ? { name: profileRows[0].name, email: profileRows[0].email } : null,
         wardrobe: items,

@@ -32,7 +32,7 @@ export function validateClothingGuess(raw: unknown): ClothingAnalysisGuess | nul
 
 export function createMockAIProvider(userId: number): AIProvider {
   return {
-    name: "WearWise Deterministic Engine",
+    name: "Vesh Deterministic Engine",
     kind: "mock-deterministic",
     async analyzeClothingImage(input) {
       try {
@@ -49,7 +49,7 @@ export function createMockAIProvider(userId: number): AIProvider {
 }
 
 /* Future providers (§27/§28) — integration points, intentionally not
-   wired: LLMProvider would route Ask WearWise's free text through a
+   wired: LLMProvider would route Ask Vesh's free text through a
    server-side LLM action (keys never in the client); VisionProvider
    would replace analyzeClothing's starting guess with real image
    classification behind this same interface. */

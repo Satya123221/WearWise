@@ -1,4 +1,6 @@
-# WearWise
+# Vesh
+
+> Formerly **WearWise** — renamed 29 Nov 2026 because the WearWise name is already a live iOS app.
 
 **Know what you own. Know what to wear. Know what to buy.**
 
@@ -6,7 +8,7 @@ An AI-powered personal wardrobe and shopping intelligence platform.
 One wardrobe powers everything: the AI Stylist, outfit generator, Style DNA,
 Snap & Style, Buy-or-Skip with duplicate detection and What-If simulation,
 wardrobe gap analysis, Smart Shopping, Weather Stylist, Pack Smart and
-Ask WearWise all read and write the same underlying data.
+Ask Vesh all read and write the same underlying data.
 
 ## Run it — standalone (no Muse runtime needed)
 
@@ -39,7 +41,7 @@ and restarts the server on file changes.
 - `drizzle/` — SQL migrations 0001–0012, run automatically on startup.
 
 Data lives in `data/` (created on first start; git-ignored):
-`data/wearwise.db` is the SQLite database, `data/photos/` holds uploaded
+`data/vesh.db` is the SQLite database, `data/photos/` holds uploaded
 wardrobe photos. Override with `WEARWISE_DATA_DIR`, and the port with
 `PORT` (default 3000). No environment variables or API keys are required
 (see `.env.example`).
@@ -73,7 +75,7 @@ future integration points).
 ```text
 User
   ↓
-WearWise State (React Context + useReducer — WearWiseProvider)
+Vesh State (React Context + useReducer — WearWiseProvider)
   ↓
 Wardrobe (server rows = single source of truth)
   ↓
@@ -113,7 +115,7 @@ derived from the wardrobe rows, never stored as frozen counters.
 | Gap analysis, insights, analytics | Deterministic derivation |
 | Weather Stylist | Demo weather reading behind a service seam |
 | Pack Smart | Deterministic capsule from owned pieces |
-| Ask WearWise | Intent routing over the real services (incl. ROI / health / evolution) |
+| Ask Vesh | Intent routing over the real services (incl. ROI / health / evolution) |
 | Smart Shop | Real branded catalogue (Meta Catalog, India/INR) |
 | Intelligence Layer | Unified engines — every outfit/purchase ships score + confidence + reasons; advanced feedback (rating + reason) updates preference weights that bias future picks |
 | Wardrobe ROI / Health / Evaluation | Deterministic derivations, shown in the Intelligence hub |
@@ -122,7 +124,7 @@ derived from the wardrobe rows, never stored as frozen counters.
 
 - **Computer vision / CLIP / YOLO** → replace the scan guess in
   `analyzeClothing` and Snap & Style scoring behind the same action contract
-- **LLM** → Ask WearWise's intent router is the seam
+- **LLM** → Ask Vesh's intent router is the seam
 - **Weather API** → `weatherService` / `getWeatherOutfit`
 - **Product APIs / affiliate feeds** → the `Product` model is source-agnostic
 - **Firebase** → `storageService` is the only localStorage gateway;
@@ -152,23 +154,23 @@ derived from the wardrobe rows, never stored as frozen counters.
 
 ## Push this code to GitHub
 
-This zip is the complete, current WearWise source (including saved
+This zip is the complete, current Vesh source (including saved
 uploaded clothes photos and the six new Unique Edge features —
 Swap & Lend Circle, Wash & Care Coach, Event Runway Planner, Style
 Time Machine, No-Buy Challenge and Rewear Impact Score), in one
-`wearwise/` folder. To put it on GitHub:
+`vesh/` folder. To put it on GitHub:
 
 1. Unzip it, then go to <https://github.com/new> and create an empty
-   repository named `WearWise` — do **not** tick "Add a README file"
+   repository named `Vesh` — do **not** tick "Add a README file"
    (this folder already has one).
-2. Open a terminal inside the unzipped `wearwise/` folder and run:
+2. Open a terminal inside the unzipped `vesh/` folder and run:
 
    ```bash
    git init
    git add .
-   git commit -m "WearWise — six new Unique Edge features"
+   git commit -m "Vesh — six new Unique Edge features"
    git branch -M main
-   git remote add origin https://github.com/<your-username>/WearWise.git
+   git remote add origin https://github.com/<your-username>/Vesh.git
    git push -u origin main
    ```
 
@@ -177,13 +179,13 @@ Time Machine, No-Buy Challenge and Rewear Impact Score), in one
    Personal access tokens → generate one with `repo` scope, and paste
    that token as the password.
 
-Already have the `WearWise` repo (Satya123221/WearWise)? Replace its
+Already have the `Vesh` repo (Satya123221/Vesh)? Replace its
 contents with this folder, then `git add .`, commit and `git push` —
 or unzip over a fresh clone for a clean match.
 
 ## Running the code
 
-WearWise is a standalone Bun + React app (see "Run it" above):
+Vesh is a standalone Bun + React app (see "Run it" above):
 
 ```bash
 bun install
@@ -238,7 +240,7 @@ bun run start       # migrations, then serves on http://localhost:3000
 Note: this standalone build replaced the Muse hosting SDK with its own
 runtime — the client talks to the server over plain `fetch` POSTs to
 `/api/actions` (`client/src/api.ts`), and `server/src/runtime.ts`
-provides the database (Drizzle + SQLite in `data/wearwise.db`) and
+provides the database (Drizzle + SQLite in `data/vesh.db`) and
 disk-backed photo storage. The action functions, models and UI are
 unchanged. See `AUDIT.md` (Security 7/10) for what is still open
 before a public launch: password reset, true account deletion, and

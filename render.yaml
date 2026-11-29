@@ -1,6 +1,7 @@
-# WearWise — Render Blueprint (Infrastructure as Code)
+# Vesh — Render Blueprint (Infrastructure as Code)
 #
 # Deploy from the GitHub repo Satya123221/WearWise, branch `standalone`:
+# (Rename the repo to Vesh in GitHub Settings once the rename lands.)
 # Render Dashboard -> New -> Blueprint -> pick the repo -> Apply.
 #
 # What this creates (about $7.25/month):
@@ -10,15 +11,15 @@
 #   - One 1 GB persistent disk ($0.25/GB-month) mounted at
 #     /opt/render/project/src/data. Only data under the mount path survives
 #     deploys and restarts; the rest of the filesystem is ephemeral.
-#     WEARWISE_DATA_DIR points the SQLite DB + uploaded photos at the disk.
-#   - Free managed TLS; add wearwise.in as a custom domain after deploy.
+#     VESH_DATA_DIR points the SQLite DB + uploaded photos at the disk.
+#   - Free managed TLS; add vesh.in as a custom domain after deploy.
 #
 # The server binds 0.0.0.0:$PORT (PORT is injected by Render) and exposes
 # GET /healthz, which Render uses as the health check.
 
 services:
   - type: web
-    name: wearwise
+    name: vesh
     runtime: bun
     region: singapore
     plan: starter
@@ -26,13 +27,13 @@ services:
     startCommand: bun run start
     healthCheckPath: /healthz
     disk:
-      name: wearwise-data
+      name: vesh-data
       mountPath: /opt/render/project/src/data
       sizeGB: 1
     envVars:
       - key: HOST
         value: "0.0.0.0"
-      - key: WEARWISE_DATA_DIR
+      - key: VESH_DATA_DIR
         value: /opt/render/project/src/data
       - key: BUN_VERSION
         value: "1.4.4"

@@ -1,4 +1,4 @@
-# WearWise Architecture
+# Vesh Architecture
 
 **Know what you own. Know what to wear. Know what to buy.**
 
@@ -39,7 +39,7 @@ logic. Server helpers in `server/src/actions.ts` are authoritative
 can show the same numbers without a round-trip.
 
 ```text
-                    WearWise Intelligence
+                    Vesh Intelligence
                             │
           ┌─────────────────┼─────────────────┐
           ▼                 ▼                 ▼
@@ -108,13 +108,13 @@ Wardrobe rows → Style DNA + Preference weights + AI Memory
   insight feed, Style Evolution, AI Evaluation dashboard, smart
   notifications with per-type toggles, 5-minute onboarding progress,
   Demo Reset, Export My Data, Delete My Data.
-- **Stylist**: outfits now show AI Confidence + “Why WearWise
+- **Stylist**: outfits now show AI Confidence + “Why Vesh
   recommends this”; feedback gained reason chips (Too formal, Don't
   like the color, Perfect…) stored via `recordDetailedFeedback`.
 - **Buy/Skip**: verdicts now show Wardrobe ROI + AI Confidence next
   to the existing breakdown.
 - **Profile**: Export / Reset Demo / Delete My Data controls.
-- **Ask WearWise**: routes ROI, health, evolution, confidence and
+- **Ask Vesh**: routes ROI, health, evolution, confidence and
   memory questions to the Intelligence hub; buy questions still route
   to the full purchase pipeline (analysis + duplicates + gaps + ROI).
 
@@ -132,7 +132,7 @@ no UI redesign, no new state silo:
   (migration 0011), bumped on every real wear path and reset by
   `markWashed`; wash interval by garment type, care method/tip by
   material. Existing rows were initialised by migration 0012 to
-  `worn_count mod (interval+1)` — WearWise has no wash history for
+  `worn_count mod (interval+1)` — Vesh has no wash history for
   them, so a user corrects any piece by marking it washed. Water/₹
   savings from not over-washing are labelled estimates, method
   disclosed in the UI.

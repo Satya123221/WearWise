@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <!-- WearWise is a single-page app behind login; the public homepage is the only indexable URL. -->
+  <!-- Vesh is a single-page app behind login; the public homepage is the only indexable URL. -->
   <url>
-    <loc>https://wearwise.in/</loc>
+    <loc>https://vesh.in/</loc>
     <lastmod>2026-11-29</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>

@@ -3,4 +3,4 @@ Allow: /
 Disallow: /api/
 Disallow: /photos/
 
-Sitemap: https://wearwise.in/sitemap.xml
+Sitemap: https://vesh.in/sitemap.xml

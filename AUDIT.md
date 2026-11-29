@@ -1,4 +1,4 @@
-# WearWise — Senior Technical Audit (2026-11-15; auth update 2026-11-16)
+# Vesh — Senior Technical Audit (2026-11-15; auth update 2026-11-16)
 
 Method: the real code was inspected, not the intended architecture —
 `client/src/App.tsx` (3,888 lines), `server/src/actions.ts` (3,022 lines,
@@ -31,7 +31,7 @@ External: Meta Catalog (build-time snapshot for the real branded
    seed/catalogue — no live external calls at runtime)
 ```
 
-## WearWise Technical Health
+## Vesh Technical Health
 
 ```text
 Overall Architecture:    7/10
@@ -54,7 +54,7 @@ Startup Readiness:       6/10
 | Style DNA, Preference weights, AI Memory | ALGORITHMIC INTELLIGENCE (derived from rows + feedback) |
 | Buy/Skip, Duplicate Detector, What-If, Gap Analysis, ROI, Health, Insights, Dead Stock, Colour Season, Repeat Radar, 7 Ways | ALGORITHMIC INTELLIGENCE |
 | Smart Shopping | ALGORITHMIC INTELLIGENCE over a real catalogue snapshot |
-| Ask WearWise | ALGORITHMIC INTELLIGENCE (intent router over the real engines) |
+| Ask Vesh | ALGORITHMIC INTELLIGENCE (intent router over the real engines) |
 | Clothing scan | MOCK AI — filename/sample starting guess, editable, no confidence shown (labelled) |
 | Snap & Style | MOCK AI — scores anchored on owned items (labelled) |
 | Weather reading | MOCK AI — fixed demo reading behind `weatherService` (labelled) |
@@ -245,7 +245,7 @@ server validates the actual bytes — magic-byte sniffing
 storing them in blob storage under per-user keys; photo URLs are
 resolved only inside session-gated actions, blobs are deleted on
 replace/remove/item-delete/Delete-My-Data, and the scan still never
-reads the image (it stays a labelled starting guess). Ask WearWise
+reads the image (it stays a labelled starting guess). Ask Vesh
 is an intent router, not an LLM, so prompt injection
 has no model to inject into yet — that changes the day the LLM seam
 is wired, and prompts must then be built server-side from validated
@@ -323,7 +323,7 @@ Impact Score. New tables `loans`, `no_buy_challenges`,
 `resisted_purchases`, `runway_plans` and the
 `wardrobe_items.wears_since_wash` column (migration 0011); migration
 0012 initialises `wears_since_wash` for existing rows from their
-wear history, since WearWise has no wash history for them.
+wear history, since Vesh has no wash history for them.
 
 Verified in the sandbox on a fresh account (see
 `docs/DATA-PLAN.md` for the full run): lend → double-lend refused →

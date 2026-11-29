@@ -85,7 +85,7 @@ export const wardrobeItems = sqliteTable("wardrobe_items", {
      bumped (wearOutfit / logWear / logChallengeWear); reset to 0 by
      markWashed. Pre-existing rows were initialised by migration 0012
      to worn_count mod (wash interval + 1) — the same spread new seeds
-     get — since WearWise has no wash history for them; the user
+     get — since Vesh has no wash history for them; the user
      corrects any piece by marking it washed. */
   wearsSinceWash: integer("wears_since_wash").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })

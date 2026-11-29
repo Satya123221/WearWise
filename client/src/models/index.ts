@@ -1,4 +1,4 @@
-/* WearWise shared data models — the single vocabulary every feature
+/* Vesh shared data models — the single vocabulary every feature
    speaks. See DATA-PLAN.md ("Shared data model & global state") for how
    these map onto the server contract and where each one is produced. */
 

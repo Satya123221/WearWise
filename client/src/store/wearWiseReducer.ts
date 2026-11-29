@@ -1,4 +1,4 @@
-/* wearWiseReducer — the single state transition function for WearWise
+/* wearWiseReducer — the single state transition function for Vesh
    (brief §14, §15, §16, §22).
  *
    Invariants enforced here:

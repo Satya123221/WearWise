@@ -12,7 +12,7 @@ export function describePreferenceEffect(rating: "love" | "good" | "unsure" | "n
   if (reason === "Too casual") return "Formality weight rises — future picks for this occasion lean smarter.";
   if (reason === "Don't like the color") return "That colour's preference weight drops; it will appear less as a lead colour.";
   if (reason === "Don't like the combination") return "That pairing is noted — the engine avoids repeating this exact combination.";
-  if (reason === "Already wear this too often") return "Rotation weight rises — WearWise will surface fresher pieces first.";
+  if (reason === "Already wear this too often") return "Rotation weight rises — Vesh will surface fresher pieces first.";
   if (reason === "Not comfortable") return "Comfort signal stored — relaxed fits get a small preference boost.";
   if (reason === "Not suitable for me") return "This style's weight drops in your preference profile.";
   if (rating === "love") return "Loved looks pull their style and colours up in future recommendations.";

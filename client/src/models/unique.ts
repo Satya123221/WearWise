@@ -1,5 +1,5 @@
 /* Models for the five Unique Edge features. All five read the same
-   shared wardrobe the rest of WearWise uses — these types only add the
+   shared wardrobe the rest of Vesh uses — these types only add the
    feature-level shapes (wear context, challenge progress, resale
    estimates, tomorrow plans, colour season) on top of the wardrobe
    item / outfit wire shapes every screen already renders. Computed

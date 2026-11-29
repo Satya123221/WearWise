@@ -25,5 +25,5 @@ export function confidenceLabel(confidence: number): string {
   if (confidence >= 80) return "High confidence";
   if (confidence >= 60) return "Good confidence";
   if (confidence >= 40) return "Building confidence — rate a few outfits and this sharpens";
-  return "Early days — add pieces and feedback so WearWise can be sure";
+  return "Early days — add pieces and feedback so Vesh can be sure";
 }

@@ -446,10 +446,10 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error }: {
     ? { background: "var(--accent)", color: "var(--accent-ink)" }
     : { color: "var(--dim)" };
   return (
-    <div className="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Log in to WearWise">
+    <div className="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Log in to Vesh">
       <button type="button" aria-label="Close login" className="absolute inset-0 h-full w-full cursor-default" style={{ background: "rgba(4,4,6,.72)", backdropFilter: "blur(6px)" }} onClick={onClose} />
       <div className="anim-pop relative w-full max-w-md rounded-t-3xl sm:rounded-3xl border p-7" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
-        <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Welcome to WearWise</p>
+        <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Welcome to Vesh</p>
         <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Your wardrobe is waiting.</h2>
         <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
           {mode === "register"
@@ -748,14 +748,14 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
   const steps = [
     { n: "01", t: "Upload", d: "Add clothes by uploading photos — one tap per piece, or a whole haul at once.", tags: ["Photo upload", "Bulk add", "Screenshot import"] },
     { n: "02", t: "Understand", d: "Vision AI reads every piece the way a stylist would.", tags: ["Category", "Colour", "Pattern", "Material", "Style", "Season", "Formality"] },
-    { n: "03", t: "Style", d: "WearWise creates outfit combinations tuned to your day.", tags: ["Occasion", "Weather", "Personal style", "Compatibility"] },
-    { n: "04", t: "Decide", d: "Before you buy something new, WearWise checks whether it actually adds value to your wardrobe.", tags: ["Buy or Skip", "Duplication check", "Projected cost-per-wear"] },
+    { n: "03", t: "Style", d: "Vesh creates outfit combinations tuned to your day.", tags: ["Occasion", "Weather", "Personal style", "Compatibility"] },
+    { n: "04", t: "Decide", d: "Before you buy something new, Vesh checks whether it actually adds value to your wardrobe.", tags: ["Buy or Skip", "Duplication check", "Projected cost-per-wear"] },
   ];
 
   return (
     <div>
       {/* ---------- HERO ---------- */}
-      <section ref={heroRef} onMouseMove={onHeroMove} className="relative overflow-hidden" aria-label="WearWise introduction">
+      <section ref={heroRef} onMouseMove={onHeroMove} className="relative overflow-hidden" aria-label="Vesh introduction">
         <div className="pointer-events-none absolute inset-0" aria-hidden="true" style={{
           background: `radial-gradient(600px 340px at ${50 + tilt.x * 8}% ${18 + tilt.y * 5}%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%), radial-gradient(500px 300px at 85% 80%, rgba(157,179,138,.08), transparent 70%)`,
           transition: "background .3s",
@@ -770,7 +770,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
               Your Wardrobe.<br /><em className="font-medium" style={{ color: "var(--accent)" }}>Powered by Intelligence.</em>
             </h1>
             <p className="mt-6 max-w-md text-lg leading-relaxed" style={{ color: "var(--dim)" }}>
-              WearWise understands what you own, helps you decide what to wear, and tells you what is actually worth buying.
+              Vesh understands what you own, helps you decide what to wear, and tells you what is actually worth buying.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
               <button type="button" onClick={openAuth} className="btn-lift rounded-full px-7 py-3.5 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Build My Wardrobe</button>
@@ -810,7 +810,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
         <div className="mx-auto max-w-6xl px-5 py-12 md:py-16">
           <h2 className="reveal font-display text-center text-3xl font-medium md:text-4xl" style={{ color: "var(--text)" }}>Built for the way you actually dress.</h2>
           <p className="reveal mx-auto mt-3 max-w-xl text-center text-sm leading-relaxed md:text-base" style={{ color: "var(--dim)" }}>
-            Tap an occasion — WearWise shows you a look for it, straight from {usingOwnWardrobe ? "your wardrobe" : "a real branded wardrobe"}. Shuffle it, save it, or style it live.
+            Tap an occasion — Vesh shows you a look for it, straight from {usingOwnWardrobe ? "your wardrobe" : "a real branded wardrobe"}. Shuffle it, save it, or style it live.
           </p>
 
           <div className="mt-8 flex flex-wrap justify-center gap-2.5" role="tablist" aria-label="Choose an occasion">
@@ -880,7 +880,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
                   </button>
                 </div>
                 <p className="mt-3 min-h-5 text-xs" style={{ color: "var(--sage)" }} role="status" aria-live="polite">
-                  {useCaseSaved ? `Saved — WearWise will prioritise ${activeUseCase.label} looks like this in your stylist.` : ""}
+                  {useCaseSaved ? `Saved — Vesh will prioritise ${activeUseCase.label} looks like this in your stylist.` : ""}
                 </p>
               </div>
 
@@ -925,8 +925,8 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
 
 
       {/* ---------- BRANDS ---------- */}
-      <section className="mx-auto max-w-6xl px-5 py-16" aria-label="Real brands in WearWise">
-        <SectionHead kicker="Real Brands · Real Clothes" title={<>Not made-up clothes.<br />The brands you actually buy.</>} sub="WearWise now runs on real products, not made-up ones: a directory of 60 brands that exist and sell in India, a starting wardrobe of 24 real branded pieces, and 18 real products in Smart Shop — Nike, Levi’s, H&M, Allen Solly, Manyavar, FabIndia and more, at real ₹ prices with links to the real product pages." />
+      <section className="mx-auto max-w-6xl px-5 py-16" aria-label="Real brands in Vesh">
+        <SectionHead kicker="Real Brands · Real Clothes" title={<>Not made-up clothes.<br />The brands you actually buy.</>} sub="Vesh now runs on real products, not made-up ones: a directory of 60 brands that exist and sell in India, a starting wardrobe of 24 real branded pieces, and 18 real products in Smart Shop — Nike, Levi’s, H&M, Allen Solly, Manyavar, FabIndia and more, at real ₹ prices with links to the real product pages." />
         <div className="mt-10 flex flex-wrap justify-center gap-2">
           {["Nike", "Adidas", "PUMA", "Levi’s", "H&M", "Zara", "Uniqlo", "Tommy Hilfiger", "Allen Solly", "Van Heusen", "Louis Philippe", "Peter England", "Manyavar", "FabIndia", "Jack & Jones", "U.S. Polo Assn.", "Marks & Spencer", "Woodland", "Roadster", "Spykar"].map((b) => (
             <button key={b} type="button" onClick={() => go("brands")} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text)" }}>{b}</button>
@@ -938,12 +938,12 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
       </section>
 
       {/* ---------- STORY ---------- */}
-      <section className="mx-auto max-w-3xl px-5 py-20 text-center" aria-label="The problem WearWise solves">
+      <section className="mx-auto max-w-3xl px-5 py-20 text-center" aria-label="The problem Vesh solves">
         <p className="reveal font-display text-4xl leading-[1.12] font-medium md:text-5xl" style={{ color: "var(--text)" }}>
           Your wardrobe is full.<br />But somehow, you still don’t know <em style={{ color: "var(--accent)" }}>what to wear.</em>
         </p>
         <p className="reveal mx-auto mt-6 max-w-xl text-base leading-relaxed" style={{ color: "var(--dim)" }}>
-          WearWise turns your wardrobe into an intelligent personal stylist. It understands what you own, learns what you like, and helps you decide what to wear — and what to buy.
+          Vesh turns your wardrobe into an intelligent personal stylist. It understands what you own, learns what you like, and helps you decide what to wear — and what to buy.
         </p>
         <div className="reveal mt-8 flex flex-wrap justify-center gap-2 text-xs font-bold tracking-[0.14em] uppercase" style={{ color: "var(--faint)" }}>
           <span>Understands</span><span aria-hidden="true">→</span><span>Learns</span><span aria-hidden="true">→</span><span>Styles</span><span aria-hidden="true">→</span><span style={{ color: "var(--accent)" }}>Decides</span>
@@ -952,7 +952,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
 
       {/* ---------- CLOSET VIZ (product preview) ---------- */}
       <section className="mx-auto max-w-6xl px-5 pb-20" aria-label="Wardrobe intelligence preview">
-        <SectionHead kicker="Wardrobe Intelligence" title={<>Your closet is more intelligent<br />than you think.</>} sub="A preview of the intelligence WearWise builds from a real wardrobe. Log in and this becomes your closet, counted live." />
+        <SectionHead kicker="Wardrobe Intelligence" title={<>Your closet is more intelligent<br />than you think.</>} sub="A preview of the intelligence Vesh builds from a real wardrobe. Log in and this becomes your closet, counted live." />
         <div className="reveal mt-12 grid gap-8 md:grid-cols-[1fr_1.2fr] md:items-center">
           <div className="text-center md:text-left">
             <p className="font-display text-[88px] leading-none font-medium" style={{ color: "var(--text)" }}>87</p>
@@ -986,7 +986,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
       </section>
 
       {/* ---------- HOW IT WORKS ---------- */}
-      <section id="how" className="border-y" style={{ borderColor: "var(--border)", background: "var(--bg-2)" }} aria-label="How WearWise works">
+      <section id="how" className="border-y" style={{ borderColor: "var(--border)", background: "var(--bg-2)" }} aria-label="How Vesh works">
         <div className="mx-auto max-w-6xl px-5 py-20">
           <SectionHead kicker="How It Works" title="Four steps between a full closet and a decided morning." />
           <div className="reveal mt-12 grid gap-3 md:grid-cols-4" role="tablist" aria-label="How it works steps">
@@ -1012,13 +1012,13 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
       </section>
 
       {/* ---------- PERSONALISATION LOOP ---------- */}
-      <section className="mx-auto max-w-6xl px-5 py-20" aria-label="How WearWise learns your style">
+      <section className="mx-auto max-w-6xl px-5 py-20" aria-label="How Vesh learns your style">
         <div className="grid items-center gap-10 md:grid-cols-2">
           <div className="reveal">
             <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Personalisation</p>
             <h2 className="font-display mt-3 text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>It doesn’t just know your clothes. It learns <em style={{ color: "var(--accent)" }}>you.</em></h2>
-            <p className="mt-5 max-w-md leading-relaxed" style={{ color: "var(--dim)" }}>Every outfit you wear, save, or skip teaches WearWise. “You keep choosing relaxed fits and neutral colours” becomes a preference it styles around — automatically.</p>
-            <div className="mt-6 inline-flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-semibold" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--sage)" }}>✦ WearWise learned your preference</div>
+            <p className="mt-5 max-w-md leading-relaxed" style={{ color: "var(--dim)" }}>Every outfit you wear, save, or skip teaches Vesh. “You keep choosing relaxed fits and neutral colours” becomes a preference it styles around — automatically.</p>
+            <div className="mt-6 inline-flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-semibold" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--sage)" }}>✦ Vesh learned your preference</div>
           </div>
           <ol className="reveal grid gap-2.5">
             {["Your Wardrobe", "Your Choices", "Your Feedback", "AI Learns Your Style", "Better Recommendations"].map((s, i, arr) => (
@@ -1041,7 +1041,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
         <div className="relative mx-auto max-w-3xl px-5 py-24 text-center">
           <h2 className="reveal font-display text-4xl leading-[1.08] font-medium md:text-6xl" style={{ color: "var(--text)" }}>Your wardrobe already has more possibilities than you think.</h2>
           <p className="reveal font-display mt-4 text-2xl italic" style={{ color: "var(--accent)" }}>Let AI find them.</p>
-          <button type="button" onClick={openAuth} className="btn-lift reveal mt-9 rounded-full px-8 py-4 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Start with WearWise</button>
+          <button type="button" onClick={openAuth} className="btn-lift reveal mt-9 rounded-full px-8 py-4 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Start with Vesh</button>
           <p className="reveal mt-10 text-xs font-bold tracking-[0.24em] uppercase leading-loose" style={{ color: "var(--dim)" }}>Know what you own.<br />Know what to wear. Know what to buy.</p>
         </div>
       </section>
@@ -1084,7 +1084,7 @@ function Dashboard({ userId, name, go, toast }: { userId: number; name: string; 
     mutationFn: (ids: number[]) => wardrobeService.markWorn(userId, ids),
     onSuccess: (_d, ids) => {
       shared?.dispatch(storeActions.markOutfitWorn(null, ids));
-      qc.invalidateQueries(); toast("Marked as worn — WearWise is learning ✦");
+      qc.invalidateQueries(); toast("Marked as worn — Vesh is learning ✦");
     },
   });
   const upgrade = useMutation({
@@ -1670,7 +1670,7 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
   return (
     <div className="mx-auto max-w-3xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Add Clothing</p>
-      <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>Teach WearWise a new piece.</h1>
+      <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>Teach Vesh a new piece.</h1>
 
       {phase === "idle" ? (
         <>
@@ -1678,7 +1678,7 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) void handleFile(f); }}>
             <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Drop your clothing photo here</p>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed" style={{ color: "var(--dim)" }}>WearWise will draft a starting guess for the name, category and colour — you review and fix every field before it’s added, so a wrong guess never sticks. Your photo is saved with the piece, so it stays on the item in your wardrobe.</p>
+            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Vesh will draft a starting guess for the name, category and colour — you review and fix every field before it’s added, so a wrong guess never sticks. Your photo is saved with the piece, so it stays on the item in your wardrobe.</p>
             <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>or</p>
             <button type="button" onClick={() => fileRef.current?.click()} className="btn-lift mt-3 rounded-full px-7 py-3 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Upload Image</button>
             <input ref={fileRef} type="file" accept="image/*" className="hidden" aria-label="Upload a clothing photo"
@@ -1717,7 +1717,7 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
                 ))}
               </ul>
             ) : (
-              <form className="anim-pop" onSubmit={(e) => { e.preventDefault(); if (!formName.trim()) { setNameError("Give this piece a name first — it’s how WearWise will refer to it."); return; } setNameError(null); setAddError(null); add.mutate(); }} aria-label="Review and edit scan result">
+              <form className="anim-pop" onSubmit={(e) => { e.preventDefault(); if (!formName.trim()) { setNameError("Give this piece a name first — it’s how Vesh will refer to it."); return; } setNameError(null); setAddError(null); add.mutate(); }} aria-label="Review and edit scan result">
                 <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--sage)" }}>Starting guess — check &amp; fix before you add</p>
                 <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Does this look right?</h2>
                 <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>This is a starting guess, not a certain reading of your photo. Correct anything that’s wrong — what you save below is exactly what goes into your wardrobe and what the stylist will use.</p>
@@ -1770,7 +1770,7 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
                 </div>
                 {discountPctOf(Number(formPrice) || 0, formMrp.trim() === "" ? null : Number(formMrp)) > 0 ? (
                   <p className="mt-2 text-xs font-semibold" style={{ color: "var(--sage)" }}>That’s {discountPctOf(Number(formPrice) || 0, Number(formMrp))}% off MRP — cost-per-wear will use the ₹ price you paid.</p>
-                ) : <p className="mt-2 text-xs" style={{ color: "var(--faint)" }}>Cost-per-wear is worked out from the price paid, in ₹. Add the MRP from the tag and WearWise shows your discount too.</p>}
+                ) : <p className="mt-2 text-xs" style={{ color: "var(--faint)" }}>Cost-per-wear is worked out from the price paid, in ₹. Add the MRP from the tag and Vesh shows your discount too.</p>}
 
                 {addError ? <p className="mt-3 text-sm" style={{ color: "var(--danger)" }} role="alert">{addError}</p> : null}
 
@@ -1901,7 +1901,7 @@ function Stylist({ userId, toast }: { userId: number; toast: (m: string) => void
           <div className="grid gap-4" aria-live="polite">
             {thread.map((m, i) => (
               <div key={i} className={m.role === "user" ? "justify-self-end" : "justify-self-start"} style={{ maxWidth: "88%" }}>
-                <p className="mb-1 text-[10px] font-bold tracking-[0.18em] uppercase" style={{ color: "var(--dim)", textAlign: m.role === "user" ? "right" : "left" }}>{m.role === "user" ? "You" : "WearWise AI"}</p>
+                <p className="mb-1 text-[10px] font-bold tracking-[0.18em] uppercase" style={{ color: "var(--dim)", textAlign: m.role === "user" ? "right" : "left" }}>{m.role === "user" ? "You" : "Vesh AI"}</p>
                 <div className="rounded-2xl px-4 py-3 text-sm leading-relaxed" style={m.role === "user"
                   ? { background: "var(--accent)", color: "var(--accent-ink)", borderBottomRightRadius: 4 }
                   : { background: "var(--surface-2)", color: "var(--text)", borderBottomLeftRadius: 4 }}>
@@ -1950,9 +1950,9 @@ function Stylist({ userId, toast }: { userId: number; toast: (m: string) => void
               <div className="mt-4"><OutfitStrip outfit={outfit} /></div>
               <p className="mt-3 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>{outfit.explanation}</p>
               {gen.data ? (
-                <div className="anim-fade-up mt-4 rounded-2xl border p-4" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }} aria-label="Why WearWise recommends this">
+                <div className="anim-fade-up mt-4 rounded-2xl border p-4" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }} aria-label="Why Vesh recommends this">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-[10px] font-bold tracking-[0.2em] uppercase" style={{ color: "var(--accent)" }}>Why WearWise recommends this</p>
+                    <p className="text-[10px] font-bold tracking-[0.2em] uppercase" style={{ color: "var(--accent)" }}>Why Vesh recommends this</p>
                     <span className="rounded-full px-2.5 py-0.5 text-[11px] font-bold" style={{ background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border)" }} title={confidenceLabel(gen.data.confidence)}>AI Confidence {gen.data.confidence}%</span>
                   </div>
                   <ul className="mt-2.5 grid gap-1.5">
@@ -2029,11 +2029,11 @@ function Stylist({ userId, toast }: { userId: number; toast: (m: string) => void
                   ))}
                 </div>
                 {feedback.data ? (
-                  <p className="anim-fade-up mt-3 text-sm" style={{ color: "var(--sage)" }} role="status">✦ WearWise is learning your style. {feedback.data.learnedNote}</p>
+                  <p className="anim-fade-up mt-3 text-sm" style={{ color: "var(--sage)" }} role="status">✦ Vesh is learning your style. {feedback.data.learnedNote}</p>
                 ) : null}
                 {feedbackGiven ? (
                   <div className="anim-fade-up mt-4">
-                    <p className="text-xs font-semibold" style={{ color: "var(--dim)" }}>Tell WearWise why — this teaches the Preference Engine specifically:</p>
+                    <p className="text-xs font-semibold" style={{ color: "var(--dim)" }}>Tell Vesh why — this teaches the Preference Engine specifically:</p>
                     <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Feedback reason">
                       {FEEDBACK_REASONS.map((reason) => (
                         <button key={reason} type="button" disabled={detailedFeedback.isPending} aria-pressed={feedbackReason === reason}
@@ -2080,7 +2080,7 @@ function OccasionTransformer({ userId }: { userId: number }) {
     <section className="mt-10 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Occasion transformer">
       <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>✦ Occasion Transformer</p>
       <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>One piece. Five lives.</h2>
-      <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Pick a hero piece — WearWise restyles it for every occasion, including festive ones: kurta + jeans + sneakers for casual, kurta + Nehru-style layer + loafers for a wedding.</p>
+      <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Pick a hero piece — Vesh restyles it for every occasion, including festive ones: kurta + jeans + sneakers for casual, kurta + Nehru-style layer + loafers for a wedding.</p>
       <div className="mt-5 flex gap-2 overflow-x-auto no-scrollbar pb-1" role="group" aria-label="Choose hero item">
         {heroes.slice(0, 8).map((i) => (
           <button key={i.id} type="button" onClick={() => { setHeroId(i.id); }} aria-pressed={hero.id === i.id}
@@ -2180,7 +2180,7 @@ function BuySkip({ userId, go }: { userId: number; go: (v: View) => void }) {
   };
   const runCustom = (e: FormEvent) => {
     e.preventDefault();
-    if (!customName.trim()) { setNameError("Type the product’s name first — that’s what WearWise scores against your wardrobe."); return; }
+    if (!customName.trim()) { setNameError("Type the product’s name first — that’s what Vesh scores against your wardrobe."); return; }
     setNameError(null);
     setScanning(true);
     analyze.reset(); dup.reset(); sim.reset();
@@ -2194,7 +2194,7 @@ function BuySkip({ userId, go }: { userId: number; go: (v: View) => void }) {
   return (
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Buy or Skip</p>
-      <h1 className="font-display mt-2 max-w-2xl text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>Before you buy it, ask WearWise.</h1>
+      <h1 className="font-display mt-2 max-w-2xl text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>Before you buy it, ask Vesh.</h1>
       <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>These samples are real products from real brands at real prices. Pick one — or type any product — and let AI decide whether it belongs in your wardrobe.</p>
 
       <div className="mt-6 flex flex-wrap gap-2" role="group" aria-label="Sample products">
@@ -2297,7 +2297,7 @@ function BuySkip({ userId, go }: { userId: number; go: (v: View) => void }) {
                 <p className="mt-2 text-[11px] leading-relaxed" style={{ color: "var(--faint)" }}>{confidenceLabel(result.confidence)} — confidence reflects how much wardrobe and product data backs this verdict.</p>
               </div>
               <div className="mt-5 border-t pt-5" style={{ borderColor: "var(--border)" }}>
-                <p className="text-[10px] font-bold tracking-[0.2em] uppercase" style={{ color: "var(--accent)" }}>WearWise Verdict</p>
+                <p className="text-[10px] font-bold tracking-[0.2em] uppercase" style={{ color: "var(--accent)" }}>Vesh Verdict</p>
                 <p className="font-display mt-2 text-2xl italic leading-snug" style={{ color: "var(--text)" }}>“{result.verdictText}”</p>
               </div>
               {result.verdict !== "SKIP" ? (
@@ -2416,7 +2416,7 @@ function Shop({ userId, toast, go }: { userId: number; toast: (m: string) => voi
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Smart Shop · Real Products</p>
       <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>Don’t buy more. Buy smarter.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Every product below is real — a real brand, a real Indian price from a live catalog (checked 13 Nov 2026), and a real product page. Where the retailer lists an MRP above the selling price, you’ll see it struck through with the % off — the way Myntra, Ajio, Flipkart and Amazon.in show it. WearWise scores each one against the wardrobe you already own. Tap View Product to see photos and buy on the retailer’s site.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Every product below is real — a real brand, a real Indian price from a live catalog (checked 13 Nov 2026), and a real product page. Where the retailer lists an MRP above the selling price, you’ll see it struck through with the % off — the way Myntra, Ajio, Flipkart and Amazon.in show it. Vesh scores each one against the wardrobe you already own. Tap View Product to see photos and buy on the retailer’s site.</p>
       <div className="mt-5 flex flex-wrap items-center gap-2">
         <span className="rounded-full border px-3.5 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>{allProducts.length} real products</span>
         <span className="rounded-full border px-3.5 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>{products.data?.brandsInCatalog ?? 0} brands in shop</span>
@@ -2495,7 +2495,7 @@ function Brands({ userId, go }: { userId: number | null; go: (v: View) => void }
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Brand Directory</p>
       <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>60 brands. One wardrobe.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>{brandsQ.data?.totalBrands ?? 60} major clothing brands that exist and sell in India — global fashion, sportswear, denim, formal and ethnic. Brands marked “In WearWise” have real products in your wardrobe or Smart Shop today; the rest are listed so you can browse the wider landscape — WearWise only claims real products for the marked brands.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>{brandsQ.data?.totalBrands ?? 60} major clothing brands that exist and sell in India — global fashion, sportswear, denim, formal and ethnic. Brands marked “In Vesh” have real products in your wardrobe or Smart Shop today; the rest are listed so you can browse the wider landscape — Vesh only claims real products for the marked brands.</p>
       <div className="mt-6 flex flex-wrap gap-2">
         <label htmlFor="brand-search" className="sr-only">Search brands</label>
         <input id="brand-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search a brand — Nike, Manyavar, Zara…"
@@ -2517,14 +2517,14 @@ function Brands({ userId, go }: { userId: number | null; go: (v: View) => void }
               <div className="flex items-start justify-between gap-2">
                 <h2 className="font-display text-[22px] leading-tight" style={{ color: "var(--text)" }}>{b.name}</h2>
                 {b.shopCount > 0 || b.ownedCount > 0
-                  ? <span className="shrink-0 rounded-full px-2.5 py-1 text-[10px] font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>IN WEARWISE</span>
+                  ? <span className="shrink-0 rounded-full px-2.5 py-1 text-[10px] font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>IN VESH</span>
                   : <span className="shrink-0 rounded-full border px-2.5 py-1 text-[10px] font-bold" style={{ borderColor: "var(--border)", color: "var(--dim)" }}>DIRECTORY</span>}
               </div>
               <p className="mt-1 text-xs font-bold tracking-[0.14em] uppercase" style={{ color: "var(--dim)" }}>{b.group} · {b.origin}</p>
               <p className="mt-2 text-sm" style={{ color: "var(--text)" }}>{b.knownFor}</p>
               <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>
                 {b.ownedCount > 0 ? `You own ${b.ownedCount} piece${b.ownedCount > 1 ? "s" : ""}. ` : ""}
-                {b.shopCount > 0 ? `${b.shopCount} product${b.shopCount > 1 ? "s" : ""} in Smart Shop.` : b.ownedCount > 0 ? "In your wardrobe." : "Catalog expanding — ask WearWise to check this brand before you buy."}
+                {b.shopCount > 0 ? `${b.shopCount} product${b.shopCount > 1 ? "s" : ""} in Smart Shop.` : b.ownedCount > 0 ? "In your wardrobe." : "Catalog expanding — ask Vesh to check this brand before you buy."}
               </p>
               {(b.shopCount > 0 || b.ownedCount > 0) ? (
                 <button type="button" onClick={() => go(b.shopCount > 0 ? "shop" : "wardrobe")} className="btn-lift mt-3 text-sm font-bold" style={{ color: "var(--accent)" }}>{b.shopCount > 0 ? "Shop this brand →" : "See in wardrobe →"}</button>
@@ -2582,7 +2582,7 @@ function SnapStyle({ userId, go }: { userId: number; go: (v: View) => void }) {
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Snap &amp; Style</p>
       <h1 className="font-display mt-2 max-w-2xl text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>Wearing it already? Get a second opinion.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Upload a photo of the outfit you're wearing. WearWise scores it, explains the score, and suggests upgrades from clothes you already own — tap a suggestion and watch the look update.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Upload a photo of the outfit you're wearing. Vesh scores it, explains the score, and suggests upgrades from clothes you already own — tap a suggestion and watch the look update.</p>
 
       {phase === "idle" ? (
         <>
@@ -2710,7 +2710,7 @@ function PackSmart({ userId }: { userId: number }) {
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Packing Assistant</p>
       <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>Pack Smarter.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Tell WearWise where and how long — it builds a capsule from clothes you already own, where every piece mixes with every other.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Tell Vesh where and how long — it builds a capsule from clothes you already own, where every piece mixes with every other.</p>
 
       <div className="mt-8 grid gap-6 lg:grid-cols-[1fr_1.4fr]">
         <section className="rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Trip details">
@@ -2741,7 +2741,7 @@ function PackSmart({ userId }: { userId: number }) {
                   <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>{destination || "Trip"} · {days} days · {tripType}</p>
                   <p className="font-display mt-2 text-4xl font-medium" style={{ color: "var(--text)" }}>{r.outfitCount} outfits from {r.itemCount} items</p>
                   <p className="mt-2 max-w-lg text-sm leading-relaxed" style={{ color: "var(--dim)" }}>{r.note}</p>
-                  {planSaved ? <p className="mt-3 text-xs font-bold" style={{ color: "var(--sage)" }} role="status">✓ Plan saved — {pack.data?.plan.selectedItemIds.length ?? 0} of your own pieces, kept in your WearWise plans.</p> : null}
+                  {planSaved ? <p className="mt-3 text-xs font-bold" style={{ color: "var(--sage)" }} role="status">✓ Plan saved — {pack.data?.plan.selectedItemIds.length ?? 0} of your own pieces, kept in your Vesh plans.</p> : null}
                 </div>
                 <div className="grid gap-0 sm:grid-cols-3" style={{ background: "var(--surface)" }}>
                   {r.groups.map((g, gi) => (
@@ -3024,7 +3024,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
   });
   const submitLend = () => {
     if (!lendItem) { setLendError("Every lendable piece is already out — or your wardrobe is empty. Add a piece first."); return; }
-    if (!borrower.trim()) { setLendError("Who is borrowing it? Add their name first — the circle only works if WearWise knows who has what."); return; }
+    if (!borrower.trim()) { setLendError("Who is borrowing it? Add their name first — the circle only works if Vesh knows who has what."); return; }
     lend.mutate();
   };
   const returnLoan = useMutation({
@@ -3124,7 +3124,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Unique Edge</p>
       <h1 className="font-display mt-2 max-w-2xl text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>Eleven things only your wardrobe knows.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Repeat memory, neglected-piece rescue, money sleeping in your closet, tomorrow decided tonight, and the colours that are actually yours — plus a lending circle, a wash coach, a week-long runway planner, a style time machine, a no-buy challenge and your rewear impact — all read from the same {all.length} pieces everything else in WearWise uses.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Repeat memory, neglected-piece rescue, money sleeping in your closet, tomorrow decided tonight, and the colours that are actually yours — plus a lending circle, a wash coach, a week-long runway planner, a style time machine, a no-buy challenge and your rewear impact — all read from the same {all.length} pieces everything else in Vesh uses.</p>
 
       {/* ============ 1 · REPEAT RADAR ============ */}
       <section className="mt-10 rounded-3xl border p-6" style={sectionCard} aria-label="Repeat Radar">
@@ -3132,7 +3132,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
           <div>
             <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>📡 Repeat Radar</p>
             <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Who has already seen this outfit?</h2>
-            <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>WearWise remembers what you wore, on which occasion, and who saw it — and warns you before the same people see the same look again inside 30 days.</p>
+            <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Vesh remembers what you wore, on which occasion, and who saw it — and warns you before the same people see the same look again inside 30 days.</p>
           </div>
           {(radarQ.data?.trackedWears ?? 0) > 0 ? <span className="rounded-full px-3 py-1 text-xs font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{radarQ.data!.trackedWears} wears tracked</span> : null}
         </div>
@@ -3226,7 +3226,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
       <section id="seven-ways" className="mt-8 rounded-3xl border p-6" style={sectionCard} aria-label="One Item, 7 Ways">
         <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>✦ One Item, 7 Ways</p>
         <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Rescue a neglected piece.</h2>
-        <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Pick a piece your wardrobe has forgotten — WearWise builds seven complete outfits around it, then a 30-day challenge turns intention into a streak.</p>
+        <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Pick a piece your wardrobe has forgotten — Vesh builds seven complete outfits around it, then a 30-day challenge turns intention into a streak.</p>
 
         <div className="mt-5 flex gap-2 overflow-x-auto no-scrollbar pb-1" role="group" aria-label="Choose a neglected piece">
           {(sevenQ.data?.candidates ?? []).map((c) => (
@@ -3338,7 +3338,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
                 })}
               </div>
             )}
-            <p className="mt-4 text-xs" style={{ color: "var(--faint)" }}>Resale figures are WearWise estimates — a base recovery rate for the category, reduced by wear — to help you decide, not marketplace quotes. Actual prices vary by platform and condition.</p>
+            <p className="mt-4 text-xs" style={{ color: "var(--faint)" }}>Resale figures are Vesh estimates — a base recovery rate for the category, reduced by wear — to help you decide, not marketplace quotes. Actual prices vary by platform and condition.</p>
           </>
         ) : <p className="mt-4 text-sm" style={{ color: "var(--dim)" }}>Counting the money in your closet…</p>}
       </section>
@@ -3347,7 +3347,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
       <section className="mt-8 rounded-3xl border p-6" style={sectionCard} aria-label="Tomorrow, Laid Out">
         <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>🌙 Tomorrow, Laid Out</p>
         <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Decide tonight. Wake up dressed.</h2>
-        <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Pick tomorrow's occasion now — WearWise lays out the outfit from tomorrow's weather and your wardrobe, and saves it so the morning has one less decision.</p>
+        <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Pick tomorrow's occasion now — Vesh lays out the outfit from tomorrow's weather and your wardrobe, and saves it so the morning has one less decision.</p>
         {tomorrow ? (
           <div className="mt-5 flex flex-wrap items-center gap-2">
             <span className="rounded-full px-3.5 py-1.5 text-xs font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{tomorrowLabel}</span>
@@ -3419,7 +3419,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
             </div>
 
             <div className="mt-7 rounded-2xl border p-5" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-              <h3 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>How WearWise read your season</h3>
+              <h3 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>How Vesh read your season</h3>
               <ul className="mt-3 grid gap-2">
                 {season.guidance.map((g) => <li key={g} className="text-sm leading-relaxed" style={{ color: "var(--text)" }}>{g}</li>)}
               </ul>
@@ -3442,7 +3442,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
           <div>
             <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>🤝 Swap & Lend Circle</p>
             <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Who has your jacket?</h2>
-            <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Lend a jacket or a kurta to a friend with a due date — WearWise tracks who has what, flags the moment a return is due, and pays you lending credits for every piece that comes home: 10 per return, +5 when it's back on time.</p>
+            <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Lend a jacket or a kurta to a friend with a due date — Vesh tracks who has what, flags the moment a return is due, and pays you lending credits for every piece that comes home: 10 per return, +5 when it's back on time.</p>
           </div>
           {swapQ.data ? <span className="rounded-full px-3 py-1 text-xs font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{swapQ.data.credits} lending credits · {swapQ.data.outNow} out now</span> : null}
         </div>
@@ -3565,7 +3565,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
                 </article>
               ))}
             </div>
-            <p className="mt-4 text-xs" style={{ color: "var(--faint)" }}>Countdowns count wears logged in WearWise since the last wash you mark here. Savings are estimates: washes a wash-after-every-wear habit would have used, minus the washes this cadence needs — water at ~40 L per garment-share of a load, laundry at ~₹50 a piece.</p>
+            <p className="mt-4 text-xs" style={{ color: "var(--faint)" }}>Countdowns count wears logged in Vesh since the last wash you mark here. Savings are estimates: washes a wash-after-every-wear habit would have used, minus the washes this cadence needs — water at ~40 L per garment-share of a load, laundry at ~₹50 a piece.</p>
           </>
         ) : <p className="mt-4 text-sm" style={{ color: "var(--dim)" }}>Reading every fabric in your wardrobe…</p>}
       </section>
@@ -3574,7 +3574,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
       <section className="mt-8 rounded-3xl border p-6" style={sectionCard} aria-label="Event Runway Planner">
         <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>🎤 Event Runway Planner</p>
         <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>A whole week, styled at once.</h2>
-        <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Placement week, fest, wedding or a trip — WearWise plans every day in one go: no repeated outfits, each day checked against its weather, and a pack checklist built from the pieces it picked.</p>
+        <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Placement week, fest, wedding or a trip — Vesh plans every day in one go: no repeated outfits, each day checked against its weather, and a pack checklist built from the pieces it picked.</p>
 
         <div className="mt-5"><ChipRow label="The event" options={["Placement Week", "College Fest", "Wedding Week", "Trip"]} value={runwayEvent} onChange={(v) => setRunwayEvent(v as typeof runwayEvent)} /></div>
         <div className="mt-4"><ChipRow label="Days to plan" options={["3", "4", "5", "6", "7"]} value={String(runwayDays)} onChange={(v) => setRunwayDays(Number(v))} /></div>
@@ -3818,12 +3818,12 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
   );
 }
 
-/* ---------------- Ask WearWise (AI command center) ---------------- */
+/* ---------------- Ask Vesh (AI command center) ---------------- */
 
 const ASK_SUGGESTIONS = ["What should I wear today?", "Do I need another black shirt?", "What should I pack for Goa?", "How can I style my beige trousers?", "Should I buy this?", "What is missing from my wardrobe?"];
 
 /* ------------------------------------------------------------------ */
-/* Intelligence — the unified WearWise Intelligence Layer (§1–§26).    */
+/* Intelligence — the unified Vesh Intelligence Layer (§1–§26).    */
 /* One hub where the engines become visible: context, style profile,   */
 /* preference weights, AI memory, confidence, extended health, ROI,    */
 /* insight feed, style evolution, AI evaluation, smart notifications,  */
@@ -3869,7 +3869,7 @@ function Intelligence({ userId, go, toast }: { userId: number; go: (v: View) => 
     const blob = new Blob([res.bundle], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = "wearwise-my-data.json"; a.click();
+    a.href = url; a.download = "vesh-my-data.json"; a.click();
     URL.revokeObjectURL(url);
     toast(`Exported ${res.itemCount} wardrobe items + outfits, analyses & feedback ✦`);
   };
@@ -3884,7 +3884,7 @@ function Intelligence({ userId, go, toast }: { userId: number; go: (v: View) => 
   const [confirmClear, setConfirmClear] = useState(false);
   const clearMemory = useMutation({
     mutationFn: () => aiService.clearAiMemory(userId),
-    onSuccess: (d) => { setConfirmClear(false); qc.invalidateQueries(); toast(d.cleared > 0 ? `AI memory cleared — ${d.cleared} learning signals removed. WearWise will relearn from your next ratings.` : "AI memory is already empty — no learning signals to clear."); },
+    onSuccess: (d) => { setConfirmClear(false); qc.invalidateQueries(); toast(d.cleared > 0 ? `AI memory cleared — ${d.cleared} learning signals removed. Vesh will relearn from your next ratings.` : "AI memory is already empty — no learning signals to clear."); },
   });
 
   const d = intel.data;
@@ -3894,17 +3894,17 @@ function Intelligence({ userId, go, toast }: { userId: number; go: (v: View) => 
     { label: "Add 5–10 clothes", done: d.context.itemCount >= 5, hint: `${d.context.itemCount} pieces so far`, target: "add" },
     { label: "AI analyzes your wardrobe", done: d.context.itemCount > 0, hint: `Health ${d.health.score}/100 · Confidence ${d.confidence}%`, target: "analytics" },
     { label: "Generate your first outfit", done: d.evaluation.outfitsSaved > 0, hint: d.evaluation.outfitsSaved > 0 ? `${d.evaluation.outfitsSaved} saved` : "Try the AI Stylist", target: "stylist" },
-    { label: "Give feedback — WearWise learns", done: d.context.feedbackCount > 0, hint: `${d.context.feedbackCount} signals so far`, target: "stylist" },
+    { label: "Give feedback — Vesh learns", done: d.context.feedbackCount > 0, hint: `${d.context.feedbackCount} signals so far`, target: "stylist" },
     { label: "Run a Buy / Skip verdict", done: d.evaluation.buyAnalyses > 0, hint: d.evaluation.buyAnalyses > 0 ? `${d.evaluation.buyAnalyses} analysed` : "Before your next purchase", target: "buy" },
   ] : [];
   const stepsDone = steps.filter((s) => s.done).length;
 
   return (
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
-      <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>WearWise Intelligence</p>
+      <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Vesh Intelligence</p>
       <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>One brain behind every recommendation.</h1>
       <p className="mt-3 max-w-2xl leading-relaxed" style={{ color: "var(--dim)" }}>
-        Context, Style, Preference, Scoring, Confidence and Explanation engines — shared by the Stylist, Buy/Skip, Smart Shop, Packing and Ask WearWise, and all computed from your {d?.context.itemCount ?? 0} pieces and {d?.context.feedbackCount ?? 0} learning signals.
+        Context, Style, Preference, Scoring, Confidence and Explanation engines — shared by the Stylist, Buy/Skip, Smart Shop, Packing and Ask Vesh, and all computed from your {d?.context.itemCount ?? 0} pieces and {d?.context.feedbackCount ?? 0} learning signals.
       </p>
       {intel.isPending ? <p className="mt-8 text-sm" style={{ color: "var(--dim)" }}>Reading your intelligence profile…</p> : null}
       {intel.isError ? <p className="mt-8 text-sm" style={{ color: "var(--danger)" }}>The intelligence layer couldn't load — pull to retry from any other tab and come back.</p> : null}
@@ -3954,7 +3954,7 @@ function Intelligence({ userId, go, toast }: { userId: number; go: (v: View) => 
           {/* AI Memory + Preference weights */}
           <div className="mt-6 grid gap-6 lg:grid-cols-2">
             <section className="rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="AI memory">
-              <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>✦ AI Memory — what WearWise remembers about your taste</h2>
+              <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>✦ AI Memory — what Vesh remembers about your taste</h2>
               <dl className="mt-4 grid gap-3 text-sm">
                 {([
                   ["Favourite colours", d.memory.favoriteColors.join(", ") || "—"],
@@ -3972,7 +3972,7 @@ function Intelligence({ userId, go, toast }: { userId: number; go: (v: View) => 
                   </div>
                 ))}
               </dl>
-              <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>Fashion preferences only — no personal data beyond your wardrobe and ratings. This memory feeds outfit generation, shopping, Buy/Skip, packing and Ask WearWise.</p>
+              <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>Fashion preferences only — no personal data beyond your wardrobe and ratings. This memory feeds outfit generation, shopping, Buy/Skip, packing and Ask Vesh.</p>
             </section>
             <section className="rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Preference weights">
               <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Preference Engine — learned weights</h2>
@@ -4134,7 +4134,7 @@ function Intelligence({ userId, go, toast }: { userId: number; go: (v: View) => 
                 <button type="button" onClick={() => void downloadExport()} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>⬇ Export My Data (JSON)</button>
               </div>
               <div className="mt-5 border-t pt-4" style={{ borderColor: "var(--border)" }}>
-                <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Clear AI Memory removes only what WearWise has learned from your ratings — preference weights, the learned Style DNA line and Style Evolution reset, and future picks stop leaning on old feedback. Your wardrobe, outfits and analyses stay untouched.</p>
+                <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Clear AI Memory removes only what Vesh has learned from your ratings — preference weights, the learned Style DNA line and Style Evolution reset, and future picks stop leaning on old feedback. Your wardrobe, outfits and analyses stay untouched.</p>
                 {!confirmClear ? (
                   <button type="button" onClick={() => setConfirmClear(true)} className="btn-lift mt-3 rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Clear AI Memory…</button>
                 ) : (
@@ -4191,16 +4191,16 @@ function AskWearWise({ userId, go, toast }: { userId: number; go: (v: View) => v
   };
   return (
     <>
-      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label="Ask WearWise — AI assistant"
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label="Ask Vesh — AI assistant"
         className="btn-lift fixed right-4 bottom-24 z-[65] flex items-center gap-2 rounded-full px-5 py-3.5 text-sm font-bold shadow-2xl md:right-6 md:bottom-6"
         style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
-        <span aria-hidden="true">✦</span> Ask WearWise
+        <span aria-hidden="true">✦</span> Ask Vesh
       </button>
       {open ? (
-        <div className="anim-pop fixed right-4 bottom-40 z-[65] flex max-h-[70dvh] w-[min(92vw,380px)] flex-col overflow-hidden rounded-3xl border shadow-2xl md:right-6 md:bottom-24" style={{ background: "var(--surface)", borderColor: "var(--border)" }} role="dialog" aria-label="Ask WearWise">
+        <div className="anim-pop fixed right-4 bottom-40 z-[65] flex max-h-[70dvh] w-[min(92vw,380px)] flex-col overflow-hidden rounded-3xl border shadow-2xl md:right-6 md:bottom-24" style={{ background: "var(--surface)", borderColor: "var(--border)" }} role="dialog" aria-label="Ask Vesh">
           <div className="flex items-center justify-between border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
             <div>
-              <p className="font-display text-xl leading-none" style={{ color: "var(--text)" }}>Ask WearWise</p>
+              <p className="font-display text-xl leading-none" style={{ color: "var(--text)" }}>Ask Vesh</p>
               <p className="mt-1 text-[11px]" style={{ color: "var(--dim)" }}>Your wardrobe, answered — from your real pieces.</p>
             </div>
             <button type="button" onClick={() => setOpen(false)} aria-label="Close assistant" className="btn-lift flex h-9 w-9 items-center justify-center rounded-full border" style={{ borderColor: "var(--border)", color: "var(--text)" }}>✕</button>
@@ -4231,7 +4231,7 @@ function AskWearWise({ userId, go, toast }: { userId: number; go: (v: View) => v
               ))}
             </div>
             <form className="flex gap-2 py-3" onSubmit={(e) => { e.preventDefault(); send(input); }}>
-              <label htmlFor="ask-input" className="sr-only">Ask WearWise a question</label>
+              <label htmlFor="ask-input" className="sr-only">Ask Vesh a question</label>
               <input id="ask-input" {...FIELDS.askWearWise.question} value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about your wardrobe…"
                 className="min-w-0 flex-1 rounded-full border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
               <button type="submit" disabled={ask.isPending} className="btn-lift shrink-0 rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Ask</button>
@@ -4267,7 +4267,7 @@ function ProfileDataControls({ userId, toast }: { userId: number; toast: (m: str
     const blob = new Blob([res.bundle], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = "wearwise-my-data.json"; a.click();
+    a.href = url; a.download = "vesh-my-data.json"; a.click();
     URL.revokeObjectURL(url);
     toast(`Exported ${res.itemCount} wardrobe items + outfits, analyses & feedback ✦`);
   };
@@ -4346,12 +4346,12 @@ function Profile({ userId, name, email, onLogout, toast }: { userId: number; nam
               </div>
             </div>
           </section>
-          <section className="rounded-3xl border p-6" style={{ background: "linear-gradient(140deg, var(--surface), var(--surface-2))", borderColor: "var(--border)" }} aria-label="What WearWise has learned">
-            <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>✦ What WearWise has learned</h2>
+          <section className="rounded-3xl border p-6" style={{ background: "linear-gradient(140deg, var(--surface), var(--surface-2))", borderColor: "var(--border)" }} aria-label="What Vesh has learned">
+            <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>✦ What Vesh has learned</h2>
             <ul className="mt-3 grid gap-2">
               {(d?.learned ?? []).map((l) => <li key={l} className="text-sm leading-relaxed" style={{ color: "var(--text)" }}>{l}</li>)}
             </ul>
-            <button type="button" onClick={() => toast("Style notes reset — WearWise will re-learn from your next choices")} className="btn-lift mt-5 rounded-full border px-4 py-2 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Reset learning</button>
+            <button type="button" onClick={() => toast("Style notes reset — Vesh will re-learn from your next choices")} className="btn-lift mt-5 rounded-full border px-4 py-2 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Reset learning</button>
           </section>
         </div>
       </div>
@@ -4363,7 +4363,7 @@ function Profile({ userId, name, email, onLogout, toast }: { userId: number; nam
         </div>
         {history.isPending ? <p className="mt-4 text-sm" style={{ color: "var(--dim)" }}>Loading your ratings…</p>
           : (history.data?.entries.length ?? 0) === 0 ? (
-            <p className="mt-4 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>No ratings yet. Generate a look in the AI Stylist and rate it — Love, Like, Neutral or Not my style — and WearWise starts weighting future outfits toward what you actually enjoy.</p>
+            <p className="mt-4 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>No ratings yet. Generate a look in the AI Stylist and rate it — Love, Like, Neutral or Not my style — and Vesh starts weighting future outfits toward what you actually enjoy.</p>
           ) : (
             <ul className="mt-4 grid gap-2.5">
               {history.data!.entries.map((e) => (
@@ -4386,7 +4386,7 @@ function Profile({ userId, name, email, onLogout, toast }: { userId: number; nam
       </section>
 
       <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t pt-6" style={{ borderColor: "var(--border)" }}>
-        <p className="text-sm" style={{ color: "var(--dim)" }}>{email === "satyajeet@demo.wearwise"
+        <p className="text-sm" style={{ color: "var(--dim)" }}>{email === "satyajeet@demo.vesh"
           ? "Signed in to the shared demo account (no password). Your wardrobe, outfits and verdicts are saved to it — create your own account from the login screen for a private one."
           : "Signed in with your password account, protected by a server session. Your wardrobe, outfits and verdicts are saved to your account."}</p>
         <button type="button" onClick={onLogout} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>Log Out</button>
@@ -4442,7 +4442,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     setAuthOpen(false); setAuthError(null);
     qc.invalidateQueries();
     setView("dashboard");
-    toast(d.seeded ? "Welcome to WearWise — your real branded wardrobe is ready ✦" : d.needsRealUpgrade ? "Welcome back — tap the banner to switch to real branded clothes ✦" : "Welcome back ✦");
+    toast(d.seeded ? "Welcome to Vesh — your real branded wardrobe is ready ✦" : d.needsRealUpgrade ? "Welcome back — tap the banner to switch to real branded clothes ✦" : "Welcome back ✦");
   };
   const loginMut = useMutation({
     mutationFn: async (a: AuthSubmit) => (a.mode === "register"
@@ -4498,7 +4498,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
         transition: "background .35s, border-color .35s",
       }}>
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-4 py-3 md:px-5">
-          <button type="button" onClick={() => setView("home")} className="btn-lift flex items-baseline gap-1.5 px-1" aria-label="WearWise home">
+          <button type="button" onClick={() => setView("home")} className="btn-lift flex items-baseline gap-1.5 px-1" aria-label="Vesh home">
             <span className="font-display text-[26px] leading-none font-semibold tracking-tight" style={{ color: "var(--text)" }}>Wear<em style={{ color: "var(--accent)" }}>Wise</em></span>
           </button>
           <nav className="hidden items-center gap-1 lg:flex" aria-label="Primary">
@@ -4534,7 +4534,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
       <main className={view === "home" ? "pt-[68px]" : "pt-[76px] pb-24 md:pb-10"}>
         {view === "home" ? <Landing go={go} openAuth={() => setAuthOpen(true)} items={landingItems.data?.items ?? []} /> : null}
         {user && view !== "home" && view !== "brands" ? (
-          <nav className="mx-auto max-w-6xl px-5 pt-5" aria-label="WearWise features">
+          <nav className="mx-auto max-w-6xl px-5 pt-5" aria-label="Vesh features">
             <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
               {FEATURE_NAV.map(([v, label]) => (
                 <button key={v} type="button" onClick={() => go(v)} aria-current={view === v ? "page" : undefined}
@@ -4591,18 +4591,18 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
             <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Company</p>
             <ul className="mt-3 grid gap-2 text-sm">
               <li><button type="button" onClick={() => { setView("home"); setTimeout(() => document.querySelector("#how")?.scrollIntoView({ behavior: "smooth" }), 60); }} className="btn-lift font-medium" style={{ color: "var(--text)" }}>About</button></li>
-              <li><button type="button" onClick={() => toast("Privacy: your wardrobe data lives in your WearWise account and is never sold.")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Privacy</button></li>
-              <li><button type="button" onClick={() => toast("Terms: WearWise is a styling assistant — final fashion decisions are gloriously yours.")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Terms</button></li>
+              <li><button type="button" onClick={() => toast("Privacy: your wardrobe data lives in your Vesh account and is never sold.")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Privacy</button></li>
+              <li><button type="button" onClick={() => toast("Terms: Vesh is a styling assistant — final fashion decisions are gloriously yours.")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Terms</button></li>
             </ul>
             <div className="mt-5 flex gap-2" aria-label="Social links">
               {[["Instagram", "◎"], ["X", "𝕏"], ["YouTube", "▷"]].map(([label, glyph]) => (
-                <button key={label} type="button" aria-label={`WearWise on ${label}`} onClick={() => toast(`WearWise on ${label} — launching with the public beta`)}
+                <button key={label} type="button" aria-label={`Vesh on ${label}`} onClick={() => toast(`Vesh on ${label} — launching with the public beta`)}
                   className="btn-lift flex h-10 w-10 items-center justify-center rounded-full border text-sm" style={{ borderColor: "var(--border)", color: "var(--text)" }}>{glyph}</button>
               ))}
             </div>
           </nav>
         </div>
-        <p className="text-center text-xs" style={{ color: "var(--faint)" }}>© 2026 WearWise</p>
+        <p className="text-center text-xs" style={{ color: "var(--faint)" }}>© 2026 Vesh</p>
       </footer>
 
       {/* ---------- Mobile bottom nav ---------- */}
@@ -4631,7 +4631,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
   );
 }
 
-/* Root — the global WearWise store wraps the whole shell (§14).
+/* Root — the global Vesh store wraps the whole shell (§14).
    Session state lives here so WearWiseProvider receives the signed-in
    user directly and can own the core queries from first render;
    AppShell's own queries use the identical React Query keys, so there

@@ -1,4 +1,4 @@
-// Standalone WearWise server (Bun).
+// Standalone Vesh server (Bun).
 //
 // Serves the built client from `client/dist/`, dispatches
 // `POST /api/actions` ({ action, args } -> { data } | { error })
@@ -9,8 +9,8 @@
 //   bun run build   # client + server bundles
 //   bun run start   # serves on $PORT (default 3000)
 //
-// Data lives in $WEARWISE_DATA_DIR (default `<repo>/data`):
-//   data/wearwise.db   SQLite database (all accounts, wardrobes, sessions)
+// Data lives in $VESH_DATA_DIR (default `<repo>/data`):
+//   data/vesh.db   SQLite database (all accounts, wardrobes, sessions)
 //   data/photos/       uploaded wardrobe photos, keyed per user
 // No API keys are needed: every "AI" feature is computed
 // deterministically from the user's own wardrobe rows.
@@ -21,8 +21,8 @@ import { Actions } from "./actions";
 import { createRuntime, readBlobFile, type ActionDefinition } from "./runtime";
 
 const rootDir = resolve(import.meta.dir, "../..");
-const dataDir = process.env.WEARWISE_DATA_DIR
-  ? resolve(process.env.WEARWISE_DATA_DIR)
+const dataDir = process.env.VESH_DATA_DIR
+  ? resolve(process.env.VESH_DATA_DIR)
   : join(rootDir, "data");
 const clientDir = join(rootDir, "client", "dist");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -171,7 +171,7 @@ const server = Bun.serve({
   },
 });
 
-console.log(`WearWise standalone server listening on http://${server.hostname}:${server.port}`);
+console.log(`Vesh standalone server listening on http://${server.hostname}:${server.port}`);
 console.log(`Database: ${runtime.dbPath}`);
 console.log(`Photos:   ${runtime.photosDir}`);
 console.log(`Client:   ${clientDir} (${Object.keys(ACTIONS).length} actions)`);

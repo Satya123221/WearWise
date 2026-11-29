@@ -1,4 +1,4 @@
-# WearWise AI Architecture
+# Vesh AI Architecture
 
 How the AI works today, what is mock, and exactly where real models
 plug in later. Rule: **never claim a feature is smarter than it is.**
@@ -20,7 +20,7 @@ plug in later. Rule: **never claim a feature is smarter than it is.**
 | AI Insight Feed | Deterministic derivation | Every line computed from rows (stale pieces, versatile anchors, colour overload, best value) |
 | Style Evolution | Deterministic derivation | Per-month dominant style from that month's stored feedback; empty months are never invented |
 | AI Evaluation | Deterministic derivation | Acceptance/love/dislike/save/wear rates from the feedback table; null rates until data exists |
-| Ask WearWise | Intent router (Mock AI / Future LLM Ready) | Routes to the real engines: outfit, purchase, gaps, packing, ROI, health, evolution, Repeat Radar… |
+| Ask Vesh | Intent router (Mock AI / Future LLM Ready) | Routes to the real engines: outfit, purchase, gaps, packing, ROI, health, evolution, Repeat Radar… |
 | Weather Stylist | **Mock AI / demo reading** | Fixed demo weather behind the `weatherService` seam, labelled in UI |
 | Clothing scan | **Mock AI / Future Vision Ready** | Filename/sample-based starting guess, fully editable, no confidence % shown |
 | Snap & Style | **Mock AI / Future Vision Ready** | Score + suggestions anchored on owned items |
@@ -76,7 +76,7 @@ system never dresses a guess up as certainty.
 
 - **Computer vision / CLIP / YOLO** → `AIProvider.analyzeClothingImage`
   and Snap & Style's scoring action.
-- **LLM** → Ask WearWise's intent router is the seam; keep prompts and
+- **LLM** → Ask Vesh's intent router is the seam; keep prompts and
   structured output inside a server action.
 - **Weather API** → `weatherService` / `getWeatherOutfit`.
 - **Product APIs / affiliate feeds** → the `Product` model is

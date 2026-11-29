@@ -7,7 +7,7 @@ import "./theme.css";
 /* Standalone QueryClient (replaces the SDK's shared `spaceQueryClient`).
    Conservative defaults: queries retry 3 times with backoff, stay fresh
    for 30s, and do not refetch on window focus. */
-const NOTICE_ID = "wearwise-failure-notice";
+const NOTICE_ID = "vesh-failure-notice";
 function showFailureNotice(error: unknown): void {
   if (typeof document === "undefined" || document.body === null) return;
   const message =
@@ -71,7 +71,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { failed: bool
     return { failed: true };
   }
   override componentDidCatch(error: unknown) {
-    console.error("WearWise failed to render:", error);
+    console.error("Vesh failed to render:", error);
   }
   private resetSavedState = () => {
     try { window.localStorage.removeItem("ww-user"); } catch { /* storage may be blocked */ }
@@ -84,14 +84,14 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { failed: bool
     return (
       <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, background: "#f6f2ea", color: "#17150f", fontFamily: "system-ui, sans-serif" }}>
         <div style={{ maxWidth: 420, textAlign: "center" }}>
-          <p style={{ fontSize: 28, fontWeight: 700, margin: "0 0 8px" }}>WearWise hit a snag</p>
+          <p style={{ fontSize: 28, fontWeight: 700, margin: "0 0 8px" }}>Vesh hit a snag</p>
           <p style={{ fontSize: 15, lineHeight: 1.55, color: "#6d675c", margin: "0 0 24px" }}>
             The app couldn’t finish loading on this device. Reloading usually fixes it — and if it doesn’t, resetting the saved sign-in and theme will.
           </p>
           <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
             <button type="button" onClick={() => window.location.reload()}
               style={{ minHeight: 44, padding: "10px 22px", borderRadius: 999, border: "none", background: "#9a7433", color: "#fffaf0", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>
-              Reload WearWise
+              Reload Vesh
             </button>
             <button type="button" onClick={this.resetSavedState}
               style={{ minHeight: 44, padding: "10px 22px", borderRadius: 999, border: "1px solid #d8d0ba", background: "transparent", color: "#17150f", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>
