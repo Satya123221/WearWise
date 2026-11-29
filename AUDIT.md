@@ -55,7 +55,7 @@ Startup Readiness:       6/10
 | Buy/Skip, Duplicate Detector, What-If, Gap Analysis, ROI, Health, Insights, Dead Stock, Colour Season, Repeat Radar, 7 Ways | ALGORITHMIC INTELLIGENCE |
 | Smart Shopping | ALGORITHMIC INTELLIGENCE over a real catalogue snapshot |
 | Ask WearWise | ALGORITHMIC INTELLIGENCE (intent router over the real engines) |
-| Clothing scan | MOCK AI — filename/sample starting guess, editable, no confidence shown (labelled) |
+| Clothing scan | MOCK AI — starting guess, editable, no confidence shown (labelled). Since 2026-11-30 the colour (and pattern, where supported) is MEASURED from the photo's actual pixels in the browser (dominant-colour statistics, centre-weighted) — real pixel measurement, not vision AI; category/material/style still come from the filename/sample fallback |
 | Snap & Style | MOCK AI — scores anchored on owned items (labelled) |
 | Weather reading | MOCK AI — fixed demo reading behind `weatherService` (labelled) |
 | Real vision / LLM / embeddings | INCOMPLETE by design — provider seams exist (`ai/providers.ts`), Tier 4 |
@@ -244,8 +244,11 @@ server validates the actual bytes — magic-byte sniffing
 (JPEG/PNG/WebP/GIF) and a ~2 MB cap, never the claimed type — before
 storing them in blob storage under per-user keys; photo URLs are
 resolved only inside session-gated actions, blobs are deleted on
-replace/remove/item-delete/Delete-My-Data, and the scan still never
-reads the image (it stays a labelled starting guess). Ask WearWise
+replace/remove/item-delete/Delete-My-Data. Since 2026-11-30 the scan
+reads the image's pixels in the browser for the colour/pattern part
+of its starting guess (dominant-colour statistics — no image leaves
+the device for this, and it is not recognition); the guess stays
+labelled and fully editable. Ask WearWise
 is an intent router, not an LLM, so prompt injection
 has no model to inject into yet — that changes the day the LLM seam
 is wired, and prompts must then be built server-side from validated

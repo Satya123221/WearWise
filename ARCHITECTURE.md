@@ -198,9 +198,36 @@ per-feature data plan and the sandbox verification of this wave.
   Demo Reset, real-wardrobe upgrade) delete all of the user's photo
   blobs first. A missing/corrupt blob resolves to no photo and the
   item falls back to its `imageKey` / colour tile — it never breaks
-  the wardrobe. The photo is stored as-is: the scan remains a
-  labelled starting guess and never "reads" the image; no confidence
-  score was added.
+  the wardrobe.
+- Upload upgrade (2026-11-30 — bulk + smarter scan + crop/rotate):
+  Add Clothing now takes many photos at once (multi-pick, drag-drop
+  of several files, or the camera via a `capture` input) into a
+  review queue: each entry carries its own editable form, a
+  quick-add with its guess values, a skip, and an advisory duplicate
+  warning (same category + same colour or a shared distinctive name
+  word, computed client-side from the same `listItems` rows — never
+  blocking). The starting guess's colour now comes from the photo
+  itself: the browser measures the dominant colour from the actual
+  pixels (centre-weighted nearest-palette statistics over a 96px
+  transform), plus a light/dark read and a pattern read only where
+  the pixels support one (solid ≥78% dominant; stripes/checks from
+  colour banding across a cell grid; two-colour block) — the review
+  screen shows what was measured ("Read from this photo's pixels:
+  colour Navy, dark tone, 62% of the frame"). This is pixel
+  statistics, not AI recognition: category/material/style still come
+  from the unchanged filename/sample fallback (`analyzeClothing`),
+  which is also what runs when the pixel read finds nothing useful;
+  the guess stays labelled "Starting guess — check & fix before you
+  add", every field stays editable, and no confidence score exists.
+  Each queue photo can be cropped (drag frame + corner handles) and
+  rotated in 90° steps before adding; one transform pipeline
+  (`drawTransformed`) renders the editor preview, the pixel read and
+  the saved 1200px JPEG, so what is cropped is exactly what is
+  measured and stored, and applying a crop re-measures the colour
+  (fields the user already corrected by hand are not overwritten).
+  No schema change and no new actions were needed: `addItem` already
+  accepted the photo, and the queue is client state over the same
+  wardrobe rows.
 - Export My Data returns wardrobe + outfits + analyses + feedback as
   JSON, plus a `photos` section listing each saved photo with the
   piece it belongs to and a link to the stored image; Delete My Data

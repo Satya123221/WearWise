@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -99,18 +99,44 @@ function withCurrent(options: string[], current: string): string[] {
 /* ------------------------------------------------------------------ */
 /* Uploaded photos                                                     */
 /*                                                                     */
-/* A picked or dropped photo is downscaled in the browser (longest     */
-/* edge 1200px, re-encoded as JPEG) before it is sent, so a multi-MB   */
-/* phone photo becomes a few hundred KB that loads fast everywhere.   */
-/* The result goes to addItem / updateItem as base64; the server       */
+/* A picked, dropped or camera-shot photo is decoded in the browser,   */
+/* optionally cropped / rotated, then downscaled (longest edge         */
+/* 1200px, re-encoded as JPEG) before it is sent, so a multi-MB phone  */
+/* photo becomes a few hundred KB that loads fast everywhere. The      */
+/* result goes to addItem / updateItem as base64; the server           */
 /* re-validates the bytes itself (magic bytes, not the claimed type)   */
-/* and stores them per-account. The photo is never "analysed" — the    */
-/* scan stays a labelled starting guess either way.                    */
+/* and stores them per-account.                                        */
+/*                                                                     */
+/* The starting guess now reads the photo itself for colour: the       */
+/* dominant colour is measured from the actual pixels (centre-         */
+/* weighted, matched to the wardrobe colour palette), with a light/    */
+/* dark read and a pattern read where the pixels support one (solid,   */
+/* banded stripes/checks, two-colour block). That is pixel statistics, */
+/* NOT AI photo recognition — category/material/style still come from  */
+/* the filename/sample fallback, everything stays editable, the guess  */
+/* stays labelled a starting guess, and no confidence score is shown.  */
+/* When pixel reading finds nothing useful, the old filename /         */
+/* 1-of-6 samples fallback is used exactly as before.                  */
 /* ------------------------------------------------------------------ */
 
 type UploadedPhoto = { dataBase64: string; mimeType: string };
 
-function processPhotoFile(file: File): Promise<UploadedPhoto> {
+/* Crop rectangle as fractions (0..1) of the rotated image. */
+type CropRect = { x: number; y: number; w: number; h: number };
+
+/* What the pixel read measured from one photo. `share` is the share of
+   sampled pixels in the dominant colour cluster; `pattern` is null
+   when the pixels don't support a pattern call. */
+type PixelGuess = {
+  colorName: string;
+  colorHex: string;
+  share: number;
+  lightness: "dark" | "mid" | "light";
+  pattern: string | null;
+  secondColorName: string | null;
+};
+
+function loadImageFromFile(file: File): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     if (!file.type.startsWith("image/")) {
       reject(new Error("That file isn't an image — pick a photo (JPEG, PNG or WebP)."));
@@ -118,31 +144,169 @@ function processPhotoFile(file: File): Promise<UploadedPhoto> {
     }
     const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      try {
-        const maxEdge = 1200;
-        const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
-        const w = Math.max(1, Math.round(img.naturalWidth * scale));
-        const h = Math.max(1, Math.round(img.naturalHeight * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = w; canvas.height = h;
-        const cx = canvas.getContext("2d");
-        if (!cx) throw new Error("canvas unavailable");
-        cx.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
-        resolve({ dataBase64: dataUrl.slice(dataUrl.indexOf(",") + 1), mimeType: "image/jpeg" });
-      } catch {
-        URL.revokeObjectURL(url);
-        reject(new Error("That photo couldn't be processed — try a different one."));
-      }
-    };
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
     img.onerror = () => {
       URL.revokeObjectURL(url);
       reject(new Error("That photo couldn't be read — it may be damaged, or a format this browser can't open (like HEIC). Try a JPEG or PNG."));
     };
     img.src = url;
   });
+}
+
+/* Draw the source image rotated (0/90/180/270) and cropped, scaled so
+   the longest edge is at most maxEdge. One code path serves the saved
+   photo (1200px), the editor preview and the pixel read (96px), so
+   what the user crops is exactly what gets measured and saved. */
+function drawTransformed(img: HTMLImageElement, rotation: number, crop: CropRect | null, maxEdge: number): HTMLCanvasElement {
+  const rot = ((rotation % 360) + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+  const rw = swap ? img.naturalHeight : img.naturalWidth;
+  const rh = swap ? img.naturalWidth : img.naturalHeight;
+  const rotated = document.createElement("canvas");
+  rotated.width = rw; rotated.height = rh;
+  const rx = rotated.getContext("2d");
+  if (!rx) throw new Error("canvas unavailable");
+  rx.translate(rw / 2, rh / 2);
+  rx.rotate((rot * Math.PI) / 180);
+  rx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+  const c = crop ?? { x: 0, y: 0, w: 1, h: 1 };
+  const sx = Math.min(rw - 1, Math.max(0, c.x * rw));
+  const sy = Math.min(rh - 1, Math.max(0, c.y * rh));
+  const sw = Math.max(1, Math.min(rw - sx, c.w * rw));
+  const sh = Math.max(1, Math.min(rh - sy, c.h * rh));
+  const scale = Math.min(1, maxEdge / Math.max(sw, sh));
+  const out = document.createElement("canvas");
+  out.width = Math.max(1, Math.round(sw * scale));
+  out.height = Math.max(1, Math.round(sh * scale));
+  const ox = out.getContext("2d");
+  if (!ox) throw new Error("canvas unavailable");
+  ox.drawImage(rotated, sx, sy, sw, sh, 0, 0, out.width, out.height);
+  return out;
+}
+
+function renderPhoto(img: HTMLImageElement, rotation: number, crop: CropRect | null): { photo: UploadedPhoto; previewUrl: string } {
+  const canvas = drawTransformed(img, rotation, crop, 1200);
+  const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+  return { photo: { dataBase64: dataUrl.slice(dataUrl.indexOf(",") + 1), mimeType: "image/jpeg" }, previewUrl: dataUrl };
+}
+
+/* Wardrobe Edit's replace-photo path: same decode + downscale as the
+   Add flow, just without crop/rotate. */
+async function processPhotoFile(file: File): Promise<UploadedPhoto> {
+  const img = await loadImageFromFile(file);
+  try {
+    return renderPhoto(img, 0, null).photo;
+  } catch {
+    throw new Error("That photo couldn't be processed — try a different one.");
+  }
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function rgbToHex(r: number, g: number, b: number): string {
+  const p = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+  return `#${p(r)}${p(g)}${p(b)}`;
+}
+
+/* Measure the dominant colour (and, where supported, the pattern) from
+   a small transformed canvas of the actual photo. Every sampled pixel
+   is matched to the nearest wardrobe palette colour; pixels near the
+   centre count up to double, because the garment is usually centred
+   and the edges are usually background. Returns null when the read
+   gives nothing useful (blank/unreadable frame) so the caller falls
+   back to the filename guess. */
+function analyzePixels(canvas: HTMLCanvasElement): PixelGuess | null {
+  try {
+    const cx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!cx || canvas.width < 8 || canvas.height < 8) return null;
+    const w = canvas.width, h = canvas.height;
+    const data = cx.getImageData(0, 0, w, h).data;
+    const palette = COLOR_OPTIONS.map((c) => ({ name: c.name, rgb: hexToRgb(c.hex) }));
+    const counts = new Array<number>(palette.length).fill(0);
+    const sums = palette.map(() => [0, 0, 0] as [number, number, number]);
+    /* Coarse cell grid for the pattern read: each cell's majority
+       palette colour, so banding (stripes/checks) shows up as colour
+       changes along one or both axes. */
+    const COLS = 24, ROWS = 18;
+    const cellCounts = new Map<string, Map<number, number>>();
+    let totalWeight = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        if ((data[i + 3] ?? 0) < 128) continue;
+        const r = data[i] ?? 0, g = data[i + 1] ?? 0, b = data[i + 2] ?? 0;
+        let best = 0, bestDist = Infinity;
+        for (let p = 0; p < palette.length; p++) {
+          const pr = palette[p]!.rgb;
+          const dr = r - pr[0], dg = g - pr[1], db = b - pr[2];
+          const dist = dr * dr * 0.3 + dg * dg * 0.45 + db * db * 0.25;
+          if (dist < bestDist) { bestDist = dist; best = p; }
+        }
+        const dxn = Math.abs(x / w - 0.5) * 2, dyn = Math.abs(y / h - 0.5) * 2;
+        const weight = 1 + (1 - Math.min(1, Math.sqrt(dxn * dxn + dyn * dyn)));
+        counts[best] = (counts[best] ?? 0) + weight;
+        const s = sums[best]!;
+        s[0] += r * weight; s[1] += g * weight; s[2] += b * weight;
+        totalWeight += weight;
+        const cellKey = `${Math.min(COLS - 1, Math.floor((x / w) * COLS))},${Math.min(ROWS - 1, Math.floor((y / h) * ROWS))}`;
+        let cell = cellCounts.get(cellKey);
+        if (!cell) { cell = new Map(); cellCounts.set(cellKey, cell); }
+        cell.set(best, (cell.get(best) ?? 0) + 1);
+      }
+    }
+    if (totalWeight <= 0) return null;
+    const order = counts.map((c, i) => ({ c, i })).sort((a, b) => b.c - a.c);
+    const top = order[0];
+    if (!top || top.c / totalWeight < 0.12) return null; // nothing dominant — no useful read
+    const share = top.c / totalWeight;
+    const s = sums[top.i]!;
+    const avg: [number, number, number] = [s[0] / top.c, s[1] / top.c, s[2] / top.c];
+    const lum = (0.2126 * avg[0] + 0.7152 * avg[1] + 0.0722 * avg[2]) / 255;
+    const second = order[1] && order[1].c / totalWeight >= 0.15 ? order[1] : null;
+    const secondShare = second ? second.c / totalWeight : 0;
+
+    const cellMajority = (col: number, row: number): number => {
+      const cell = cellCounts.get(`${col},${row}`);
+      if (!cell) return top.i;
+      let bi = top.i, bc = -1;
+      for (const [pi, n] of cell) if (n > bc) { bc = n; bi = pi; }
+      return bi;
+    };
+    const rowMajor: number[] = [], colMajor: number[] = [];
+    for (let rI = 0; rI < ROWS; rI++) {
+      const tally = new Map<number, number>();
+      for (let cI = 0; cI < COLS; cI++) { const m = cellMajority(cI, rI); tally.set(m, (tally.get(m) ?? 0) + 1); }
+      let bi = top.i, bc = -1; for (const [pi, n] of tally) if (n > bc) { bc = n; bi = pi; }
+      rowMajor.push(bi);
+    }
+    for (let cI = 0; cI < COLS; cI++) {
+      const tally = new Map<number, number>();
+      for (let rI = 0; rI < ROWS; rI++) { const m = cellMajority(cI, rI); tally.set(m, (tally.get(m) ?? 0) + 1); }
+      let bi = top.i, bc = -1; for (const [pi, n] of tally) if (n > bc) { bc = n; bi = pi; }
+      colMajor.push(bi);
+    }
+    const changes = (arr: number[]) => arr.reduce((n, v, i) => (i > 0 && v !== arr[i - 1] ? n + 1 : n), 0);
+    const rowChanges = changes(rowMajor), colChanges = changes(colMajor);
+
+    let pattern: string | null = null;
+    if (share >= 0.78) pattern = "Solid";
+    else if (rowChanges >= 3 && colChanges >= 3) pattern = "Checked";
+    else if ((rowChanges >= 3 && colChanges <= 1) || (colChanges >= 3 && rowChanges <= 1)) pattern = "Striped";
+    else if (second && secondShare >= 0.2 && share + secondShare >= 0.6) pattern = "Colour Block";
+
+    return {
+      colorName: palette[top.i]!.name,
+      colorHex: rgbToHex(avg[0], avg[1], avg[2]),
+      share,
+      lightness: lum < 0.32 ? "dark" : lum > 0.68 ? "light" : "mid",
+      pattern,
+      secondColorName: second ? palette[second.i]!.name : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1567,105 +1731,358 @@ function Wardrobe({ userId, go, toast }: { userId: number; go: (v: View) => void
   );
 }
 
-/* ---------------- Add Clothing / AI scan ---------------- */
+/* ---------------- Add Clothing / scan + bulk upload ---------------- */
 
 const SAMPLES = ["Navy shirt photo", "Cream overshirt photo", "Black tee photo", "Jeans photo", "Kurta photo", "Loafers photo"];
+const SCAN_STEPS = ["Looking at your photo", "Detecting category", "Detecting colour", "Understanding style & fit", "Drafting your starting guess"];
+
+type ScanDetected = ApiResponse<typeof api, "analyzeClothing">["detected"];
+
+/* The editable review form for one queue entry — pre-filled with the
+   starting guess, fully correctable before anything is saved. */
+type ScanForm = {
+  name: string; category: string; color: string; pattern: string; material: string;
+  style: string; fit: string; occasions: string[]; favorite: boolean;
+  season: string; price: string; mrp: string;
+};
+
+function formFromDetected(d: ScanDetected): ScanForm {
+  return {
+    name: d.name, category: d.category, color: d.color, pattern: d.pattern,
+    material: d.material, style: d.style, fit: d.fit, occasions: [...d.occasions],
+    favorite: false, season: d.season,
+    price: String(d.suggestedPrice), mrp: d.suggestedMrp ? String(d.suggestedMrp) : "",
+  };
+}
+
+/* One photo (or sample) in the bulk review queue. The decoded source
+   image is kept so crop/rotate can re-render and re-measure it; the
+   form lives on the entry so moving through the queue never loses an
+   edit. */
+type QueueEntry = {
+  key: number;
+  fileName: string;
+  sampleIndex: number | null; // non-null for sample garments (no real photo)
+  sourceImg: HTMLImageElement | null;
+  detected: ScanDetected | null;
+  pixel: PixelGuess | null;
+  photo: UploadedPhoto | null;
+  previewUrl: string | null;
+  rotation: number;
+  crop: CropRect | null;
+  form: ScanForm | null;
+  colorTouched: boolean;
+  patternTouched: boolean;
+  status: "pending" | "added" | "skipped";
+};
+
+/* Merge the pixel read into the filename/sample guess: the measured
+   colour (and pattern, when the pixels support one) wins; everything
+   else keeps the fallback guess. The colour word inside the guessed
+   name is swapped too, so the name doesn't contradict the colour. */
+function mergePixelIntoDetected(detected: ScanDetected, pixel: PixelGuess | null): ScanDetected {
+  if (!pixel) return detected;
+  let name = detected.name;
+  if (pixel.colorName.toLowerCase() !== detected.color.toLowerCase()) {
+    const escaped = detected.color.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(escaped, "i");
+    if (re.test(name)) name = name.replace(re, pixel.colorName);
+  }
+  return { ...detected, name, color: pixel.colorName, colorHex: pixel.colorHex, pattern: pixel.pattern ?? detected.pattern };
+}
+
+/* Duplicate warning: same category as an owned piece AND (same colour
+   OR a shared distinctive name word). Advisory only — the user may be
+   adding a genuine second one. */
+function findDuplicates(items: Item[], form: ScanForm): Item[] {
+  const cat = form.category.trim().toLowerCase();
+  const col = form.color.trim().toLowerCase();
+  const tokens = new Set(form.name.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 5));
+  return items.filter((i) => {
+    if (i.category.toLowerCase() !== cat) return false;
+    if (i.color.toLowerCase() === col) return true;
+    return i.name.toLowerCase().split(/[^a-z0-9]+/).some((t) => t.length >= 5 && tokens.has(t));
+  });
+}
+
+/* Crop / rotate editor for one queue photo. Works on the rotated,
+   uncropped image; the crop box is dragged to move and its corners
+   dragged to resize (fractions of the frame, pointer events so it
+   works by touch). Rotating resets the crop box — the fractions are
+   in rotated-frame terms. Apply re-renders + re-measures the photo in
+   the parent; nothing is saved until the piece itself is added. */
+function PhotoEditor({ img, rotation, crop, onApply, onCancel }: {
+  img: HTMLImageElement;
+  rotation: number;
+  crop: CropRect | null;
+  onApply: (rotation: number, crop: CropRect | null) => void;
+  onCancel: () => void;
+}) {
+  const [rot, setRot] = useState(rotation);
+  const [cropOn, setCropOn] = useState(crop !== null);
+  const [box, setBox] = useState<CropRect>(crop ?? { x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+  const frameRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ mode: string; startX: number; startY: number; orig: CropRect } | null>(null);
+  const rotatedUrl = useMemo(() => {
+    try { return drawTransformed(img, rot, null, 900).toDataURL("image/jpeg", 0.85); } catch { return null; }
+  }, [img, rot]);
+
+  const startDrag = (mode: string) => (e: ReactPointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, orig: { ...box } };
+  };
+  const onDragMove = (e: ReactPointerEvent) => {
+    const drag = dragRef.current;
+    const frame = frameRef.current;
+    if (!drag || !frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    const dx = (e.clientX - drag.startX) / rect.width;
+    const dy = (e.clientY - drag.startY) / rect.height;
+    const o = drag.orig;
+    const MIN = 0.15;
+    let { x, y, w, h } = o;
+    if (drag.mode === "move") {
+      x = Math.min(1 - o.w, Math.max(0, o.x + dx));
+      y = Math.min(1 - o.h, Math.max(0, o.y + dy));
+    } else {
+      let x2 = o.x + o.w, y2 = o.y + o.h;
+      if (drag.mode.includes("e")) x2 = Math.min(1, Math.max(o.x + MIN, o.x + o.w + dx));
+      if (drag.mode.includes("s")) y2 = Math.min(1, Math.max(o.y + MIN, o.y + o.h + dy));
+      if (drag.mode.includes("w")) x = Math.max(0, Math.min(o.x + o.w - MIN, o.x + dx));
+      if (drag.mode.includes("n")) y = Math.max(0, Math.min(o.y + o.h - MIN, o.y + dy));
+      w = x2 - x; h = y2 - y;
+    }
+    setBox({ x, y, w, h });
+  };
+  const endDrag = () => { dragRef.current = null; };
+
+  return (
+    <div className="anim-pop rounded-3xl border p-4" style={{ borderColor: "var(--accent)", background: "var(--surface)" }} role="group" aria-label="Crop and rotate photo">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm font-bold" style={{ color: "var(--text)" }}>Crop &amp; rotate</p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => { setRot((r) => (r + 270) % 360); setBox({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 }); }} className="btn-lift rounded-full border px-3 py-1.5 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }} aria-label="Rotate photo left 90 degrees">⟲ Rotate left</button>
+          <button type="button" onClick={() => { setRot((r) => (r + 90) % 360); setBox({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 }); }} className="btn-lift rounded-full border px-3 py-1.5 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }} aria-label="Rotate photo right 90 degrees">⟳ Rotate right</button>
+          <button type="button" onClick={() => setCropOn((v) => !v)} aria-pressed={cropOn} className="btn-lift rounded-full border px-3 py-1.5 text-xs font-semibold" style={cropOn ? { background: "var(--accent)", color: "var(--accent-ink)", borderColor: "var(--accent)" } : { borderColor: "var(--border)", color: "var(--text)" }}>Crop {cropOn ? "on" : "off"}</button>
+        </div>
+      </div>
+      <div ref={frameRef} className="relative mt-3 touch-none select-none overflow-hidden rounded-2xl" style={{ background: "var(--surface-2)" }}
+        onPointerMove={onDragMove} onPointerUp={endDrag} onPointerCancel={endDrag}>
+        {rotatedUrl ? <img src={rotatedUrl} alt="Photo being cropped" className="block h-auto w-full" draggable={false} /> : null}
+        {cropOn ? (
+          <div className="absolute cursor-move border-2" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%`, borderColor: "var(--accent)", boxShadow: "0 0 0 9999px rgba(0,0,0,.55)" }}
+            onPointerDown={startDrag("move")} role="img" aria-label="Crop area — drag to move, drag corners to resize">
+            {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+              <span key={corner} onPointerDown={startDrag(corner)} aria-hidden="true"
+                className="absolute h-5 w-5 rounded-md border-2"
+                style={{
+                  background: "var(--accent)", borderColor: "var(--surface)",
+                  left: corner.includes("w") ? -10 : undefined, right: corner.includes("e") ? -10 : undefined,
+                  top: corner.includes("n") ? -10 : undefined, bottom: corner.includes("s") ? -10 : undefined,
+                  cursor: corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize",
+                }} />
+            ))}
+          </div>
+        ) : null}
+      </div>
+      <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>{cropOn ? "Drag the frame to move it, drag a corner to resize. Only what's inside the frame is kept." : "Turn Crop on to trim the photo down to the garment."} Rotating resets the crop frame.</p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" onClick={() => onApply(rot, cropOn ? box : null)} className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Apply crop &amp; rotation</button>
+        <button type="button" onClick={onCancel} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--dim)" }}>Cancel</button>
+      </div>
+    </div>
+  );
+}
 
 function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => void; toast: (m: string) => void }) {
   const qc = useQueryClient();
+  const wardrobe = useItems(userId);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [phase, setPhase] = useState<"idle" | "scanning" | "done">("idle");
-  const [preview, setPreview] = useState<string | null>(null);
-  const [fileName, setFileName] = useState("");
-  const [sampleIdx, setSampleIdx] = useState(0);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const keyRef = useRef(0);
+  const [phase, setPhase] = useState<"idle" | "busy" | "scanning" | "review" | "done">("idle");
+  const [queue, setQueue] = useState<QueueEntry[]>([]);
+  const [current, setCurrent] = useState(0);
+  const [busyText, setBusyText] = useState("");
+  const [batchErrors, setBatchErrors] = useState<string[]>([]);
   const [stepIdx, setStepIdx] = useState(0);
-  // Editable scan-result form — pre-filled with the scan's starting guess,
-  // fully correctable before anything is saved.
-  const [formName, setFormName] = useState("");
-  const [formCategory, setFormCategory] = useState("Shirt");
-  const [formColor, setFormColor] = useState("Black");
-  const [formPattern, setFormPattern] = useState("Solid");
-  const [formMaterial, setFormMaterial] = useState("Cotton");
-  const [formStyle, setFormStyle] = useState("Casual");
-  const [formFit, setFormFit] = useState("Regular");
-  const [formOccasions, setFormOccasions] = useState<string[]>([]);
-  const [formFavorite, setFormFavorite] = useState(false);
-  const [formSeason, setFormSeason] = useState("All Season");
-  const [formPrice, setFormPrice] = useState("");
-  const [formMrp, setFormMrp] = useState("");
   const [nameError, setNameError] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
-  /* The uploaded photo itself (downscaled) — saved with the item on
-     Add, so the piece keeps its own photo in the wardrobe. Null for
-     sample garments, which keep the stock imageKey visual instead. */
-  const [photo, setPhoto] = useState<UploadedPhoto | null>(null);
-  const [photoError, setPhotoError] = useState<string | null>(null);
-  const scan = useMutation({ mutationFn: () => api.analyzeClothing({ userId, hint: fileName, sampleIndex: sampleIdx }) });
+  const [addingKey, setAddingKey] = useState<number | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
 
-  // Pre-fill the form from each new scan result (once per result).
-  const detectedForForm = scan.data?.detected;
-  useEffect(() => {
-    if (!detectedForForm) return;
-    setFormName(detectedForForm.name);
-    setFormCategory(detectedForForm.category);
-    setFormColor(detectedForForm.color);
-    setFormPattern(detectedForForm.pattern);
-    setFormMaterial(detectedForForm.material);
-    setFormStyle(detectedForForm.style);
-    setFormFit(detectedForForm.fit);
-    setFormOccasions(detectedForForm.occasions);
-    setFormSeason(detectedForForm.season);
-    setFormPrice(String(detectedForForm.suggestedPrice));
-    setFormMrp(detectedForForm.suggestedMrp ? String(detectedForForm.suggestedMrp) : "");
-  }, [detectedForForm]);
+  const nextKey = () => { keyRef.current += 1; return keyRef.current; };
+  const patchEntry = (key: number, patch: Partial<QueueEntry>) =>
+    setQueue((q) => q.map((e) => (e.key === key ? { ...e, ...patch } : e)));
+  const patchForm = (key: number, patch: Partial<ScanForm>) =>
+    setQueue((q) => q.map((e) => (e.key === key && e.form ? { ...e, form: { ...e.form, ...patch } } : e)));
 
-  const add = useMutation({
-    mutationFn: () => {
-      const d = scan.data!.detected;
-      return api.addItem({
-        userId,
-        name: formName.trim() || d.name,
-        category: formCategory, slot: slotForCategory(formCategory, d.slot),
-        color: formColor, colorHex: colorHexFor(formColor, d.colorHex),
-        pattern: formPattern, material: formMaterial, style: formStyle, season: formSeason,
-        fit: formFit, occasions: formOccasions, favorite: formFavorite,
-        formality: d.formality, price: Number(formPrice) || 0,
-        mrp: formMrp.trim() === "" ? null : Number(formMrp) || null, imageKey: d.imageKey,
-        photo,
-      });
-    },
-    onSuccess: () => { qc.invalidateQueries(); toast("Added to your wardrobe ✦"); go("wardrobe"); },
-    onError: (e) => setAddError(e instanceof Error ? e.message : "Couldn’t add that — check the name and try again."),
-  });
+  const entry = queue[current] ?? null;
+  const pendingCount = queue.filter((e) => e.status === "pending").length;
+  const addedCount = queue.filter((e) => e.status === "added").length;
+  const skippedCount = queue.filter((e) => e.status === "skipped").length;
+  const dupes = entry && entry.form ? findDuplicates(wardrobe.data?.items ?? [], entry.form) : [];
 
-  const startScan = (name: string, idx: number, url: string | null) => {
-    setFileName(name); setSampleIdx(idx); setPreview(url); setPhase("scanning"); setStepIdx(0); scan.reset();
+  useEffect(() => { setEditorOpen(false); setNameError(null); setAddError(null); }, [current]);
+
+  /* After an entry is resolved, move to the next pending one; when the
+     queue is fully resolved, show the summary. Reads the queue snapshot
+     with the just-resolved status applied. */
+  const advanceAfter = (snapshot: QueueEntry[], resolvedKey: number) => {
+    const from = snapshot.findIndex((e) => e.key === resolvedKey);
+    const next = snapshot.findIndex((e, i) => i > from && e.status === "pending");
+    if (next >= 0) { setCurrent(next); return; }
+    const anyPending = snapshot.findIndex((e) => e.status === "pending");
+    if (anyPending >= 0) { setCurrent(anyPending); return; }
+    setPhase("done");
   };
-  /* A real file pick/drop: validate + downscale the photo first. A
-     non-image or unreadable file never starts a scan — the user gets
-     a clear message and stays on the upload screen. */
-  const handleFile = async (file: File) => {
-    setPhotoError(null);
-    try {
-      const processed = await processPhotoFile(file);
-      setPhoto(processed);
-      startScan(file.name, Math.floor(Math.random() * 6), `data:${processed.mimeType};base64,${processed.dataBase64}`);
-    } catch (e) {
-      setPhoto(null);
-      setPhotoError(e instanceof Error ? e.message : "That photo couldn't be used — try a different one.");
+
+  const addEntry = async (target: QueueEntry) => {
+    if (!target.form || !target.detected || addingKey !== null) return;
+    const f = target.form, d = target.detected;
+    if (!f.name.trim()) {
+      setCurrent(queue.findIndex((e) => e.key === target.key));
+      setNameError("Give this piece a name first — it’s how WearWise will refer to it.");
+      return;
     }
+    setAddingKey(target.key);
+    setAddError(null);
+    try {
+      await api.addItem({
+        userId,
+        name: f.name.trim(),
+        category: f.category, slot: slotForCategory(f.category, d.slot),
+        color: f.color, colorHex: colorHexFor(f.color, d.colorHex),
+        pattern: f.pattern, material: f.material, style: f.style, season: f.season,
+        fit: f.fit, occasions: f.occasions, favorite: f.favorite,
+        formality: d.formality, price: Number(f.price) || 0,
+        mrp: f.mrp.trim() === "" ? null : Number(f.mrp) || null, imageKey: d.imageKey,
+        photo: target.photo,
+      });
+      const snapshot = queue.map((e) => (e.key === target.key ? { ...e, status: "added" as const } : e));
+      setQueue(snapshot);
+      qc.invalidateQueries();
+      toast("Added to your wardrobe ✦");
+      advanceAfter(snapshot, target.key);
+    } catch (e) {
+      setAddError(e instanceof Error ? e.message : "Couldn’t add that — check the name and try again.");
+    } finally {
+      setAddingKey(null);
+    }
+  };
+
+  const skipEntry = (target: QueueEntry) => {
+    const snapshot = queue.map((e) => (e.key === target.key ? { ...e, status: "skipped" as const } : e));
+    setQueue(snapshot);
+    advanceAfter(snapshot, target.key);
+  };
+
+  /* Bulk intake: every picked/dropped/camera file is decoded, its
+     colour measured from the pixels, and a starting guess drafted —
+     then the whole batch waits in the review queue. A file that isn't
+     a readable image is reported and skipped, never blocks the rest. */
+  const handleFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setBatchErrors([]);
+    setAddError(null);
+    const startIdx = queue.length;
+    setPhase("busy");
+    const newEntries: QueueEntry[] = [];
+    const errs: string[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]!;
+      setBusyText(`Reading photo ${i + 1} of ${files.length} — ${file.name}`);
+      try {
+        const img = await loadImageFromFile(file);
+        const { photo, previewUrl } = renderPhoto(img, 0, null);
+        const pixel = analyzePixels(drawTransformed(img, 0, null, 96));
+        const res = await api.analyzeClothing({ userId, hint: file.name, sampleIndex: Math.floor(Math.random() * 6) });
+        const detected = mergePixelIntoDetected(res.detected, pixel);
+        newEntries.push({
+          key: nextKey(), fileName: file.name, sampleIndex: null, sourceImg: img,
+          detected, pixel, photo, previewUrl, rotation: 0, crop: null,
+          form: formFromDetected(detected), colorTouched: false, patternTouched: false, status: "pending",
+        });
+      } catch (e) {
+        errs.push(`${file.name} — ${e instanceof Error ? e.message : "that photo couldn't be used."}`);
+      }
+    }
+    if (errs.length > 0) setBatchErrors(errs);
+    if (newEntries.length > 0) {
+      setQueue((q) => [...q, ...newEntries]);
+      setCurrent(startIdx);
+      setPhase("review");
+    } else {
+      setPhase(queue.length > 0 ? "review" : "idle");
+    }
+  };
+
+  /* Sample garments keep the original scan flow: a short step
+     animation, then the same review form with the sample guess. */
+  const startSample = (idx: number) => {
+    setBatchErrors([]);
+    const e: QueueEntry = {
+      key: nextKey(), fileName: SAMPLES[idx] ?? "Sample garment", sampleIndex: idx, sourceImg: null,
+      detected: null, pixel: null, photo: null, previewUrl: null, rotation: 0, crop: null,
+      form: null, colorTouched: false, patternTouched: false, status: "pending",
+    };
+    setQueue([e]);
+    setCurrent(0);
+    setStepIdx(0);
+    setPhase("scanning");
   };
   useEffect(() => {
     if (phase !== "scanning") return;
-    const timers = [350, 900, 1450, 2000, 2500].map((ms, i) => setTimeout(() => setStepIdx(i + 1), ms));
-    const done = setTimeout(() => { scan.mutate(); setPhase("done"); }, 2900);
+    const target = queue[current];
+    if (!target || target.sampleIndex === null) return;
+    const timers = [350, 800, 1250, 1700, 2100].map((ms, i) => setTimeout(() => setStepIdx(i + 1), ms));
+    const done = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await api.analyzeClothing({ userId, hint: target.fileName, sampleIndex: target.sampleIndex ?? 0 });
+          patchEntry(target.key, { detected: res.detected, form: formFromDetected(res.detected) });
+        } catch { /* the review still opens; the form stays at defaults via the fallback below */ }
+        setPhase("review");
+      })();
+    }, 2500);
     return () => { timers.forEach(clearTimeout); clearTimeout(done); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
 
-  const detected = scan.data?.detected;
-  const steps = scan.data?.steps ?? ["Looking at your photo", "Detecting category", "Detecting colour", "Understanding style & fit", "Drafting your starting guess"];
-  const scanVisual = preview ?? (detected?.imageKey ? IMAGES[detected.imageKey] : undefined);
+  /* Crop/rotate applied: re-render the saved photo from the source
+     image and re-measure the pixels — cropping the background out
+     usually makes the colour read better. Colour/pattern fields the
+     user has already corrected by hand are left alone. */
+  const applyTransform = (target: QueueEntry, rotation: number, crop: CropRect | null) => {
+    if (!target.sourceImg) return;
+    try {
+      const { photo, previewUrl } = renderPhoto(target.sourceImg, rotation, crop);
+      const pixel = analyzePixels(drawTransformed(target.sourceImg, rotation, crop, 96));
+      const detected = target.detected && pixel
+        ? { ...target.detected, color: pixel.colorName, colorHex: pixel.colorHex, pattern: pixel.pattern ?? target.detected.pattern }
+        : target.detected;
+      const form = target.form && pixel
+        ? {
+            ...target.form,
+            color: target.colorTouched ? target.form.color : pixel.colorName,
+            pattern: target.patternTouched || !pixel.pattern ? target.form.pattern : pixel.pattern,
+          }
+        : target.form;
+      patchEntry(target.key, { rotation, crop, photo, previewUrl, pixel, detected, form });
+      setEditorOpen(false);
+      toast("Photo updated — colour re-read from the cropped photo");
+    } catch {
+      setAddError("That crop couldn't be applied — try a different one.");
+    }
+  };
+
+  const scanVisual = entry
+    ? entry.previewUrl ?? (entry.detected?.imageKey ? IMAGES[entry.detected.imageKey] : undefined)
+    : undefined;
+  const form = entry?.form ?? null;
+  const detected = entry?.detected ?? null;
 
   return (
     <div className="mx-auto max-w-3xl px-5 py-8 md:py-12">
@@ -1676,126 +2093,215 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
         <>
           <div className="mt-8 rounded-3xl border-2 border-dashed p-10 text-center" style={{ borderColor: "var(--border)", background: "var(--surface)" }}
             onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) void handleFile(f); }}>
-            <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Drop your clothing photo here</p>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed" style={{ color: "var(--dim)" }}>WearWise will draft a starting guess for the name, category and colour — you review and fix every field before it’s added, so a wrong guess never sticks. Your photo is saved with the piece, so it stays on the item in your wardrobe.</p>
+            onDrop={(e) => { e.preventDefault(); void handleFiles(Array.from(e.dataTransfer.files)); }}>
+            <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Drop your clothing photos here</p>
+            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Add one piece or a whole haul at once — each photo joins a review queue. WearWise reads the dominant colour straight from each photo’s pixels and drafts a starting guess for the rest; you review and fix every field before anything is added, so a wrong guess never sticks. Each photo is saved with its piece, so it stays on the item in your wardrobe.</p>
             <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>or</p>
-            <button type="button" onClick={() => fileRef.current?.click()} className="btn-lift mt-3 rounded-full px-7 py-3 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Upload Image</button>
-            <input ref={fileRef} type="file" accept="image/*" className="hidden" aria-label="Upload a clothing photo"
-              onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleFile(f); e.target.value = ""; }} />
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+              <button type="button" onClick={() => fileRef.current?.click()} className="btn-lift rounded-full px-7 py-3 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Upload Photos</button>
+              <button type="button" onClick={() => cameraRef.current?.click()} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>Take a Photo</button>
+            </div>
+            <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" aria-label="Upload clothing photos"
+              onChange={(e) => { void handleFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
+            <input ref={cameraRef} type="file" accept="image/*" capture="environment" className="hidden" aria-label="Take a photo of a garment"
+              onChange={(e) => { void handleFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
           </div>
-          {photoError ? <p className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--danger)", color: "var(--danger)", background: "var(--surface)" }} role="alert">{photoError}</p> : null}
+          {batchErrors.length > 0 ? (
+            <div className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--danger)", color: "var(--danger)", background: "var(--surface)" }} role="alert">
+              {batchErrors.map((err) => <p key={err}>{err}</p>)}
+            </div>
+          ) : null}
           <p className="mt-8 text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>No photo handy? Try a sample garment</p>
           <div className="mt-3 flex flex-wrap gap-2">
             {SAMPLES.map((s, i) => (
-              <button key={s} type="button" onClick={() => { setPhoto(null); setPhotoError(null); startScan(s, i, null); }} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>{s}</button>
+              <button key={s} type="button" onClick={() => startSample(i)} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>{s}</button>
             ))}
           </div>
         </>
-      ) : (
-        <div className="mt-8 grid gap-6 md:grid-cols-2">
-          <div className="relative aspect-[4/5] overflow-hidden rounded-3xl border" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-            {scanVisual ? <img src={scanVisual} alt={fileName || "Uploaded clothing"} className="h-full w-full object-cover" />
-              : <div className="flex h-full items-center justify-center p-8 text-center"><p className="font-display text-2xl italic" style={{ color: "var(--dim)" }}>{fileName}</p></div>}
-            {phase === "scanning" ? (
-              <>
-                <div className="scan-line absolute left-0 h-0.5 w-full" style={{ background: "var(--accent)", boxShadow: "0 0 24px 4px color-mix(in srgb, var(--accent) 65%, transparent)" }} aria-hidden="true" />
-                <div className="absolute inset-x-0 bottom-0 p-4" style={{ background: "linear-gradient(to top, rgba(5,5,8,.85), transparent)" }}>
-                  <p className="text-sm font-bold text-white">Preparing a starting guess…</p>
-                </div>
-              </>
-            ) : null}
-          </div>
-          <div>
-            {phase === "scanning" || !detected ? (
-              <ul className="grid gap-3" aria-live="polite">
-                {steps.map((s, i) => (
-                  <li key={s} className="flex items-center gap-3 rounded-2xl border px-4 py-3.5" style={{ borderColor: "var(--border)", background: "var(--surface)", opacity: stepIdx > i ? 1 : 0.4, transition: "opacity .4s" }}>
-                    <span className="flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold" style={{ background: stepIdx > i ? "var(--sage)" : "var(--border)", color: stepIdx > i ? "#0d120a" : "var(--dim)" }}>{stepIdx > i ? "✓" : "·"}</span>
-                    <span className="text-sm font-semibold" style={{ color: "var(--text)" }}>{s}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <form className="anim-pop" onSubmit={(e) => { e.preventDefault(); if (!formName.trim()) { setNameError("Give this piece a name first — it’s how WearWise will refer to it."); return; } setNameError(null); setAddError(null); add.mutate(); }} aria-label="Review and edit scan result">
-                <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--sage)" }}>Starting guess — check &amp; fix before you add</p>
-                <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Does this look right?</h2>
-                <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>This is a starting guess, not a certain reading of your photo. Correct anything that’s wrong — what you save below is exactly what goes into your wardrobe and what the stylist will use.</p>
-
-                <div className="mt-5">
-                  <label htmlFor="scan-name" className="mb-1.5 block text-[10px] font-bold tracking-[0.16em] uppercase" style={{ color: "var(--dim)" }}>Name</label>
-                  <input id="scan-name" {...FIELDS.addItem.name} value={formName} onChange={(e) => setFormName(e.target.value)}
-                    className="w-full rounded-xl border px-3.5 py-2.5 text-sm font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
-                    placeholder="e.g. My red hoodie" aria-label="Garment name" />
-                  {nameError ? <p className="mt-1.5 text-xs font-semibold" style={{ color: "var(--danger)" }} role="alert">{nameError}</p> : null}
-                </div>
-
-                <div className="mt-4 grid grid-cols-2 gap-3">
-                  <GarmentSelect id="scan-category" label="Category" value={formCategory} onChange={setFormCategory} options={CATEGORY_OPTIONS} />
-                  <div>
-                    <GarmentSelect id="scan-color" label="Colour" value={formColor} onChange={setFormColor} options={COLOR_OPTIONS.map((c) => c.name)} />
-                  </div>
-                  <GarmentSelect id="scan-pattern" label="Pattern" value={formPattern} onChange={setFormPattern} options={PATTERN_OPTIONS} />
-                  <GarmentSelect id="scan-material" label="Material" value={formMaterial} onChange={setFormMaterial} options={MATERIAL_OPTIONS} />
-                  <GarmentSelect id="scan-style" label="Style" value={formStyle} onChange={setFormStyle} options={STYLE_OPTIONS} />
-                  <GarmentSelect id="scan-season" label="Season" value={formSeason} onChange={setFormSeason} options={SEASON_OPTIONS} />
-                  <GarmentSelect id="scan-fit" label="Fit" value={formFit} onChange={setFormFit} options={FIT_OPTIONS} />
-                </div>
-
-                <div className="mt-4">
-                  <OccasionChips label="Best for (occasions)" value={formOccasions} onChange={setFormOccasions} />
-                </div>
-                <button type="button" onClick={() => setFormFavorite((v) => !v)} aria-pressed={formFavorite}
-                  className="btn-lift mt-4 rounded-full border px-4 py-2 text-xs font-bold"
-                  style={formFavorite ? { background: "var(--accent)", color: "var(--accent-ink)", borderColor: "var(--accent)" } : { borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>
-                  {formFavorite ? "★ Favourite piece" : "☆ Mark as favourite"}
-                </button>
-
-                <div className="mt-3 flex items-center gap-2 text-xs" style={{ color: "var(--dim)" }}>
-                  <span className="h-5 w-5 shrink-0 rounded-full border" style={{ background: colorHexFor(formColor, detected.colorHex), borderColor: "var(--border)" }} aria-hidden="true" />
-                  <span>{formColor} · files as {SLOT_LABEL[slotForCategory(formCategory, detected.slot)] ?? formCategory} · {formCategory}</span>
-                </div>
-
-                <div className="mt-4 grid grid-cols-2 gap-3">
-                  <div>
-                    <label htmlFor="scan-price" className="mb-1.5 block text-[10px] font-bold tracking-[0.16em] uppercase" style={{ color: "var(--dim)" }}>Price paid (₹) — guess {inr(detected.suggestedPrice)}</label>
-                    <input id="scan-price" {...FIELDS.addItem.price} type="number" value={formPrice} onChange={(e) => setFormPrice(e.target.value)}
-                      className="w-full rounded-xl border px-3.5 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} aria-label="Price paid in rupees" />
-                  </div>
-                  <div>
-                    <label htmlFor="scan-mrp" className="mb-1.5 block text-[10px] font-bold tracking-[0.16em] uppercase" style={{ color: "var(--dim)" }}>MRP (₹) — on the tag, optional</label>
-                    <input id="scan-mrp" {...FIELDS.addItem.mrp} type="number" value={formMrp} onChange={(e) => setFormMrp(e.target.value)} placeholder="e.g. 2999"
-                      className="w-full rounded-xl border px-3.5 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} aria-label="MRP in rupees, optional" />
-                  </div>
-                </div>
-                {discountPctOf(Number(formPrice) || 0, formMrp.trim() === "" ? null : Number(formMrp)) > 0 ? (
-                  <p className="mt-2 text-xs font-semibold" style={{ color: "var(--sage)" }}>That’s {discountPctOf(Number(formPrice) || 0, Number(formMrp))}% off MRP — cost-per-wear will use the ₹ price you paid.</p>
-                ) : <p className="mt-2 text-xs" style={{ color: "var(--faint)" }}>Cost-per-wear is worked out from the price paid, in ₹. Add the MRP from the tag and WearWise shows your discount too.</p>}
-
-                {addError ? <p className="mt-3 text-sm" style={{ color: "var(--danger)" }} role="alert">{addError}</p> : null}
-
-                {photo ? (
-                  <div className="mt-4 flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--dim)" }}>
-                    <span>Your photo will be saved with this piece — it stays on the item in your wardrobe, and you can replace or remove it later from Wardrobe → Edit.</span>
-                    <button type="button" onClick={() => { setPhoto(null); setPreview(null); }} className="btn-lift rounded-full border px-3 py-1 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Don’t save the photo</button>
-                  </div>
-                ) : null}
-
-                <div className="mt-6 flex flex-wrap gap-2">
-                  <button type="submit" disabled={add.isPending} className="btn-lift rounded-full px-6 py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{add.isPending ? "Adding…" : "Add to Wardrobe"}</button>
-                  <button type="button" onClick={() => go("stylist")} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Try an Outfit</button>
-                  <button type="button" onClick={() => { setPhase("idle"); setPreview(null); setPhoto(null); }} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--dim)" }}>Scan another</button>
-                </div>
-                <p className="mt-3 text-xs" style={{ color: "var(--faint)" }}>You can fix any of this later too — Wardrobe → Edit covers the same fields.</p>
-              </form>
-            )}
+      ) : phase === "busy" ? (
+        <div className="mt-8 rounded-3xl border p-10 text-center" style={{ borderColor: "var(--border)", background: "var(--surface)" }} aria-live="polite">
+          <p className="font-display text-2xl" style={{ color: "var(--text)" }}>Reading your photos…</p>
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>{busyText}</p>
+          <p className="mx-auto mt-3 max-w-md text-xs leading-relaxed" style={{ color: "var(--faint)" }}>Each photo is measured for its real dominant colour and shrunk to a wardrobe-friendly size — then you review every piece before it’s added.</p>
+        </div>
+      ) : phase === "done" ? (
+        <div className="anim-pop mt-8 rounded-3xl border p-10 text-center" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+          <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Queue finished</p>
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>{addedCount} added to your wardrobe{skippedCount > 0 ? ` · ${skippedCount} skipped` : ""}. Every piece can still be corrected later — Wardrobe → Edit covers the same fields.</p>
+          <div className="mt-6 flex flex-wrap justify-center gap-2">
+            <button type="button" onClick={() => go("wardrobe")} className="btn-lift rounded-full px-6 py-3 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>View Wardrobe</button>
+            <button type="button" onClick={() => go("stylist")} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Try an Outfit</button>
+            <button type="button" onClick={() => { setQueue([]); setCurrent(0); setPhase("idle"); }} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--dim)" }}>Add more photos</button>
           </div>
         </div>
+      ) : (
+        <>
+          {/* Review queue strip */}
+          <div className="mt-8">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-bold" style={{ color: "var(--text)" }}>
+                {queue.length > 1 ? <>Review queue — photo {Math.min(current + 1, queue.length)} of {queue.length} · {addedCount} added{pendingCount > 0 ? ` · ${pendingCount} to go` : ""}</> : "Review this piece"}
+              </p>
+              <button type="button" onClick={() => { setQueue([]); setCurrent(0); setPhase("idle"); }} className="btn-lift rounded-full border px-3.5 py-1.5 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--dim)" }}>Start over</button>
+            </div>
+            {queue.length > 1 ? (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {queue.map((q, i) => (
+                  <span key={q.key} className="inline-flex items-center gap-1.5 rounded-full border py-1 pr-1.5 pl-1" style={{ borderColor: i === current ? "var(--accent)" : "var(--border)", background: i === current ? "var(--surface-2)" : "var(--surface)" }}>
+                    <button type="button" disabled={q.status !== "pending"} onClick={() => setCurrent(i)} aria-label={`Review photo ${i + 1}: ${q.fileName}`} className="flex items-center gap-1.5 rounded-full disabled:opacity-60">
+                      {q.previewUrl ? <img src={q.previewUrl} alt="" className="h-7 w-7 rounded-full object-cover" /> : <span className="flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-bold" style={{ background: "var(--surface-2)", color: "var(--dim)" }}>{i + 1}</span>}
+                      <span className="max-w-28 truncate text-xs font-semibold" style={{ color: "var(--text)" }}>{q.form?.name ?? q.fileName}</span>
+                      <span className="text-xs" style={{ color: q.status === "added" ? "var(--sage)" : "var(--faint)" }} aria-hidden="true">{q.status === "added" ? "✓" : q.status === "skipped" ? "–" : "•"}</span>
+                    </button>
+                    {q.status === "pending" && i !== current ? (
+                      <button type="button" onClick={() => void addEntry(q)} disabled={addingKey !== null} aria-label={`Quick-add ${q.form?.name ?? q.fileName} with its starting guess`} className="btn-lift rounded-full px-2.5 py-1 text-[11px] font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Quick-add</button>
+                    ) : null}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            {batchErrors.length > 0 ? (
+              <div className="mt-3 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--danger)", color: "var(--danger)", background: "var(--surface)" }} role="alert">
+                {batchErrors.map((err) => <p key={err}>Skipped: {err}</p>)}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="mt-6 grid gap-6 md:grid-cols-2">
+            <div>
+              <div className="relative aspect-[4/5] overflow-hidden rounded-3xl border" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                {scanVisual ? <img src={scanVisual} alt={entry?.fileName || "Uploaded clothing"} className="h-full w-full object-cover" />
+                  : <div className="flex h-full items-center justify-center p-8 text-center"><p className="font-display text-2xl italic" style={{ color: "var(--dim)" }}>{entry?.fileName}</p></div>}
+                {phase === "scanning" ? (
+                  <>
+                    <div className="scan-line absolute left-0 h-0.5 w-full" style={{ background: "var(--accent)", boxShadow: "0 0 24px 4px color-mix(in srgb, var(--accent) 65%, transparent)" }} aria-hidden="true" />
+                    <div className="absolute inset-x-0 bottom-0 p-4" style={{ background: "linear-gradient(to top, rgba(5,5,8,.85), transparent)" }}>
+                      <p className="text-sm font-bold text-white">Preparing a starting guess…</p>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+              {entry && entry.sourceImg && phase !== "scanning" ? (
+                <div className="mt-3">
+                  {editorOpen ? (
+                    <PhotoEditor img={entry.sourceImg} rotation={entry.rotation} crop={entry.crop}
+                      onApply={(rot, crp) => applyTransform(entry, rot, crp)} onCancel={() => setEditorOpen(false)} />
+                  ) : (
+                    <button type="button" onClick={() => setEditorOpen(true)} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>Crop / rotate photo</button>
+                  )}
+                </div>
+              ) : null}
+            </div>
+            <div>
+              {phase === "scanning" || !form || !detected || !entry ? (
+                <ul className="grid gap-3" aria-live="polite">
+                  {SCAN_STEPS.map((s, i) => (
+                    <li key={s} className="flex items-center gap-3 rounded-2xl border px-4 py-3.5" style={{ borderColor: "var(--border)", background: "var(--surface)", opacity: stepIdx > i ? 1 : 0.4, transition: "opacity .4s" }}>
+                      <span className="flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold" style={{ background: stepIdx > i ? "var(--sage)" : "var(--border)", color: stepIdx > i ? "#0d120a" : "var(--dim)" }}>{stepIdx > i ? "✓" : "·"}</span>
+                      <span className="text-sm font-semibold" style={{ color: "var(--text)" }}>{s}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <form className="anim-pop" onSubmit={(e) => { e.preventDefault(); void addEntry(entry); }} aria-label="Review and edit scan result">
+                  <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--sage)" }}>Starting guess — check &amp; fix before you add</p>
+                  <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Does this look right?</h2>
+                  <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>This is a starting guess, not a certain reading of your photo. Correct anything that’s wrong — what you save below is exactly what goes into your wardrobe and what the stylist will use.</p>
+
+                  {entry.pixel ? (
+                    <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--dim)" }}>
+                      <span className="font-bold" style={{ color: "var(--text)" }}>Read from this photo’s pixels:</span>{" "}
+                      colour {entry.pixel.colorName} ({entry.pixel.lightness} tone, {Math.round(entry.pixel.share * 100)}% of the frame)
+                      {entry.pixel.secondColorName ? <> · also seeing {entry.pixel.secondColorName}</> : null}
+                      {entry.pixel.pattern ? <> · pattern read as {entry.pixel.pattern}</> : null}
+                      . Category and the rest still come from the filename guess — check them below.
+                    </p>
+                  ) : entry.sourceImg ? (
+                    <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--dim)" }}>
+                      The pixels didn’t give a clear colour read for this photo, so the colour falls back to the filename guess — check it below.
+                    </p>
+                  ) : null}
+
+                  {dupes.length > 0 ? (
+                    <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed font-semibold" style={{ borderColor: "var(--accent)", background: "var(--surface)", color: "var(--text)" }} role="alert">
+                      Possible duplicate — you already have {dupes.slice(0, 2).map((d) => `${d.name} (${d.category}, ${d.color})`).join(" and ")}{dupes.length > 2 ? ` and ${dupes.length - 2} more` : ""}. Add it only if it’s genuinely a different piece.
+                    </p>
+                  ) : null}
+
+                  <div className="mt-5">
+                    <label htmlFor="scan-name" className="mb-1.5 block text-[10px] font-bold tracking-[0.16em] uppercase" style={{ color: "var(--dim)" }}>Name</label>
+                    <input id="scan-name" {...FIELDS.addItem.name} value={form.name} onChange={(e) => patchForm(entry.key, { name: e.target.value })}
+                      className="w-full rounded-xl border px-3.5 py-2.5 text-sm font-semibold" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
+                      placeholder="e.g. My red hoodie" aria-label="Garment name" />
+                    {nameError ? <p className="mt-1.5 text-xs font-semibold" style={{ color: "var(--danger)" }} role="alert">{nameError}</p> : null}
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-3">
+                    <GarmentSelect id="scan-category" label="Category" value={form.category} onChange={(v) => patchForm(entry.key, { category: v })} options={CATEGORY_OPTIONS} />
+                    <div>
+                      <GarmentSelect id="scan-color" label="Colour" value={form.color} onChange={(v) => { patchForm(entry.key, { color: v }); patchEntry(entry.key, { colorTouched: true }); }} options={COLOR_OPTIONS.map((c) => c.name)} />
+                    </div>
+                    <GarmentSelect id="scan-pattern" label="Pattern" value={form.pattern} onChange={(v) => { patchForm(entry.key, { pattern: v }); patchEntry(entry.key, { patternTouched: true }); }} options={PATTERN_OPTIONS} />
+                    <GarmentSelect id="scan-material" label="Material" value={form.material} onChange={(v) => patchForm(entry.key, { material: v })} options={MATERIAL_OPTIONS} />
+                    <GarmentSelect id="scan-style" label="Style" value={form.style} onChange={(v) => patchForm(entry.key, { style: v })} options={STYLE_OPTIONS} />
+                    <GarmentSelect id="scan-season" label="Season" value={form.season} onChange={(v) => patchForm(entry.key, { season: v })} options={SEASON_OPTIONS} />
+                    <GarmentSelect id="scan-fit" label="Fit" value={form.fit} onChange={(v) => patchForm(entry.key, { fit: v })} options={FIT_OPTIONS} />
+                  </div>
+
+                  <div className="mt-4">
+                    <OccasionChips label="Best for (occasions)" value={form.occasions} onChange={(v) => patchForm(entry.key, { occasions: v })} />
+                  </div>
+                  <button type="button" onClick={() => patchForm(entry.key, { favorite: !form.favorite })} aria-pressed={form.favorite}
+                    className="btn-lift mt-4 rounded-full border px-4 py-2 text-xs font-bold"
+                    style={form.favorite ? { background: "var(--accent)", color: "var(--accent-ink)", borderColor: "var(--accent)" } : { borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>
+                    {form.favorite ? "★ Favourite piece" : "☆ Mark as favourite"}
+                  </button>
+
+                  <div className="mt-3 flex items-center gap-2 text-xs" style={{ color: "var(--dim)" }}>
+                    <span className="h-5 w-5 shrink-0 rounded-full border" style={{ background: colorHexFor(form.color, detected.colorHex), borderColor: "var(--border)" }} aria-hidden="true" />
+                    <span>{form.color} · files as {SLOT_LABEL[slotForCategory(form.category, detected.slot)] ?? form.category} · {form.category}</span>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="scan-price" className="mb-1.5 block text-[10px] font-bold tracking-[0.16em] uppercase" style={{ color: "var(--dim)" }}>Price paid (₹) — guess {inr(detected.suggestedPrice)}</label>
+                      <input id="scan-price" {...FIELDS.addItem.price} type="number" value={form.price} onChange={(e) => patchForm(entry.key, { price: e.target.value })}
+                        className="w-full rounded-xl border px-3.5 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} aria-label="Price paid in rupees" />
+                    </div>
+                    <div>
+                      <label htmlFor="scan-mrp" className="mb-1.5 block text-[10px] font-bold tracking-[0.16em] uppercase" style={{ color: "var(--dim)" }}>MRP (₹) — on the tag, optional</label>
+                      <input id="scan-mrp" {...FIELDS.addItem.mrp} type="number" value={form.mrp} onChange={(e) => patchForm(entry.key, { mrp: e.target.value })} placeholder="e.g. 2999"
+                        className="w-full rounded-xl border px-3.5 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} aria-label="MRP in rupees, optional" />
+                    </div>
+                  </div>
+                  {discountPctOf(Number(form.price) || 0, form.mrp.trim() === "" ? null : Number(form.mrp)) > 0 ? (
+                    <p className="mt-2 text-xs font-semibold" style={{ color: "var(--sage)" }}>That’s {discountPctOf(Number(form.price) || 0, Number(form.mrp))}% off MRP — cost-per-wear will use the ₹ price you paid.</p>
+                  ) : <p className="mt-2 text-xs" style={{ color: "var(--faint)" }}>Cost-per-wear is worked out from the price paid, in ₹. Add the MRP from the tag and WearWise shows your discount too.</p>}
+
+                  {addError ? <p className="mt-3 text-sm" style={{ color: "var(--danger)" }} role="alert">{addError}</p> : null}
+
+                  {entry.photo ? (
+                    <div className="mt-4 flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--dim)" }}>
+                      <span>Your photo will be saved with this piece — it stays on the item in your wardrobe, and you can replace or remove it later from Wardrobe → Edit.</span>
+                      <button type="button" onClick={() => patchEntry(entry.key, { photo: null, previewUrl: null })} className="btn-lift rounded-full border px-3 py-1 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Don’t save the photo</button>
+                    </div>
+                  ) : null}
+
+                  <div className="mt-6 flex flex-wrap gap-2">
+                    <button type="submit" disabled={addingKey !== null} className="btn-lift rounded-full px-6 py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{addingKey === entry.key ? "Adding…" : queue.length > 1 ? "Add to Wardrobe & Next" : "Add to Wardrobe"}</button>
+                    <button type="button" onClick={() => skipEntry(entry)} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Skip this photo</button>
+                    <button type="button" onClick={() => go("stylist")} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Try an Outfit</button>
+                  </div>
+                  <p className="mt-3 text-xs" style={{ color: "var(--faint)" }}>You can fix any of this later too — Wardrobe → Edit covers the same fields.</p>
+                </form>
+              )}
+            </div>
+          </div>
+        </>
       )}
     </div>
   );
 }
-
 /* ---------------- AI Stylist ---------------- */
 
 function Stylist({ userId, toast }: { userId: number; toast: (m: string) => void }) {

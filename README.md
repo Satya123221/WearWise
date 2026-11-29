@@ -181,7 +181,7 @@ bun run build       # builds server actions and the client bundle
   user's real wardrobe rows. Honest limits: runway weather is the
   labelled demo-weather seam, impact and wash savings are labelled
   estimates over exact wear counts, and Time Machine starts with one
-  month of demo history and grows with logged wears.
+  month of demo history and grows with logged wears. Upload upgrade (2026-11-30): Add Clothing now takes many photos at once into a review queue (multi-pick, drag-drop, camera) with a per-photo editable form, quick-add, skip and an advisory duplicate warning; the starting guess's colour is measured from the photo's actual pixels in the browser (dominant-colour statistics — not AI recognition, no confidence score), and each photo can be cropped/rotated before adding. No schema change, no new server actions.
 - `server/src/schema.ts` + `drizzle/` — database schema (including the
   `sessions` table, `password_hash` on profiles, the `login_attempts`
   table, `photo_blob_key` on wardrobe items, the `loans`,
