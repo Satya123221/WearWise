@@ -10,7 +10,7 @@
 // Re-prefix only the bare imported-asset URLs to `./assets/...`
 // (idempotent: `./assets/<f>` does not contain `./<f>`).
 
-import { rm } from "node:fs/promises";
+import { rm, copyFile } from "node:fs/promises";
 import { basename } from "node:path";
 import tailwindPlugin from "bun-plugin-tailwind";
 
@@ -66,3 +66,10 @@ for (const output of result.outputs) {
 }
 
 console.log(`Client built to ${OUTDIR} (${result.outputs.length} outputs)`);
+
+// Copy static SEO files (robots.txt, sitemap.xml) into dist so the
+// standalone server serves them at /robots.txt and /sitemap.xml.
+for (const name of ["robots.txt", "sitemap.xml"]) {
+  await copyFile(`./client/public/${name}`, `${OUTDIR}/${name}`);
+}
+console.log(`Copied public files to ${OUTDIR}`);
