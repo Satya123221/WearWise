@@ -1,0 +1,38 @@
+# WearWise — Render Blueprint (Infrastructure as Code)
+#
+# Deploy from the GitHub repo Satya123221/WearWise, branch `standalone`:
+# Render Dashboard -> New -> Blueprint -> pick the repo -> Apply.
+#
+# What this creates (about $7.25/month):
+#   - One web service, Bun native runtime, Starter plan ($7/mo, always on).
+#     Render's free tier cannot be used: it sleeps after 15 min and cannot
+#     attach a persistent disk, so accounts and uploaded photos would be lost.
+#   - One 1 GB persistent disk ($0.25/GB-month) mounted at
+#     /opt/render/project/src/data. Only data under the mount path survives
+#     deploys and restarts; the rest of the filesystem is ephemeral.
+#     WEARWISE_DATA_DIR points the SQLite DB + uploaded photos at the disk.
+#   - Free managed TLS; add wearwise.in as a custom domain after deploy.
+#
+# The server binds 0.0.0.0:$PORT (PORT is injected by Render) and exposes
+# GET /healthz, which Render uses as the health check.
+
+services:
+  - type: web
+    name: wearwise
+    runtime: bun
+    region: singapore
+    plan: starter
+    buildCommand: bun install && bun run build
+    startCommand: bun run start
+    healthCheckPath: /healthz
+    disk:
+      name: wearwise-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
+    envVars:
+      - key: HOST
+        value: "0.0.0.0"
+      - key: WEARWISE_DATA_DIR
+        value: /opt/render/project/src/data
+      - key: BUN_VERSION
+        value: "1.4.4"
