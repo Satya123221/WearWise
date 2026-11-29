@@ -5,7 +5,10 @@
 # Render Dashboard -> New -> Blueprint -> pick the repo -> Apply.
 #
 # What this creates (about $7.25/month):
-#   - One web service, Bun native runtime, Starter plan ($7/mo, always on).
+#   - One web service, Node native runtime, Starter plan ($7/mo, always on).
+#     It runs Bun commands (bun is preinstalled in Render's native
+#     runtimes; BUN_VERSION pins it) — `runtime: bun` is NOT a valid
+#     Blueprint value, Render only accepts node/python/ruby/go/elixir/rust.
 #     Render's free tier cannot be used: it sleeps after 15 min and cannot
 #     attach a persistent disk, so accounts and uploaded photos would be lost.
 #   - One 1 GB persistent disk ($0.25/GB-month) mounted at
@@ -20,7 +23,7 @@
 services:
   - type: web
     name: vesh
-    runtime: bun
+    runtime: node
     region: singapore
     plan: starter
     buildCommand: bun install && bun run build
