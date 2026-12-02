@@ -590,11 +590,25 @@ function SectionHead({ kicker, title, sub }: { kicker: string; title: ReactNode;
 type AuthSubmit = { mode: "login" | "register"; name: string; email: string; password: string };
 type ResetSubmit = { email: string; code: string; newPassword: string };
 
-function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage }: {
+/* Google's "G" mark for the sign-in button (Google's own brand
+   asset paths, drawn inline so no external image is fetched). */
+function GoogleLogo() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true" focusable="false" className="shrink-0">
+      <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z" />
+      <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+      <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.3-2.3 4.3-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z" />
+    </svg>
+  );
+}
+
+function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, onGoogle, googleConfigured, googleBusy }: {
   open: boolean; onClose: () => void;
   onLogin: (a: AuthSubmit) => void; onDemo: () => void; busy: boolean; error: string | null;
   onForgot: (email: string) => void; onReset: (a: ResetSubmit) => void;
   resetBusy: boolean; resetError: string | null; resetStage: "none" | "sent" | "done";
+  onGoogle: () => void; googleConfigured: boolean | null; googleBusy: boolean;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [view, setView] = useState<"auth" | "forgot" | "reset">("auth");
@@ -745,9 +759,23 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onRe
                 className="btn-lift rounded-full border py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
                 Continue with the demo account
               </button>
+              <div className="flex items-center gap-3" aria-hidden="true">
+                <span className="h-px flex-1" style={{ background: "var(--border)" }} />
+                <span className="text-[11px] font-bold tracking-[0.2em] uppercase" style={{ color: "var(--faint)" }}>or</span>
+                <span className="h-px flex-1" style={{ background: "var(--border)" }} />
+              </div>
+              <button type="button" disabled={busy || googleBusy || googleConfigured !== true} onClick={onGoogle}
+                className="btn-lift flex items-center justify-center gap-3 rounded-full border py-3 text-sm font-semibold disabled:opacity-60" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>
+                <GoogleLogo /> {googleBusy ? "Opening Google…" : "Continue with Google"}
+              </button>
+              {googleConfigured === false ? (
+                <p className="text-center text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
+                  Google sign-in isn't set up yet — it needs a free Google Cloud OAuth client, added under Profile → Google Sign-In Settings.
+                </p>
+              ) : null}
             </form>
             <p className="mt-4 text-center text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
-              Passwords are hashed on the server (PBKDF2) and never stored in plain text; every request is checked against your server session. The one-tap demo account is shared and has no password.
+              Passwords are hashed on the server (PBKDF2) and never stored in plain text; every request is checked against your server session. Google sign-in is verified with Google on the server — WearWise never sees your Google password. The one-tap demo account is shared and has no password.
             </p>
           </>
         )}
@@ -766,6 +794,9 @@ function authErrorMessage(e: unknown): string {
     "demo account", "at least 8 characters", "session has expired",
     "doesn't match or has expired", "Too many reset attempts", "account not deleted",
     "Google rejected that key", "Couldn't reach Google",
+    "Google sign-in didn't work", "Google sign-in isn't set up yet", "Google sign-in was cancelled",
+    "doesn't look like a Google OAuth client ID", "The redirect URI must start with",
+    "Paste the OAuth client secret", "Type your account email exactly",
   ];
   for (const p of phrases) {
     const at = text.indexOf(p);
@@ -4959,7 +4990,107 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
   );
 }
 
-function ProfileDataControls({ userId, toast, isDemo, onDeleted }: { userId: number; toast: (m: string) => void; isDemo: boolean; onDeleted: () => void }) {
+/* Google Sign-In settings: the Google Cloud OAuth client behind
+   "Continue with Google". The client ID and redirect URI are shown
+   (the ID is public by design in OAuth); the client secret is
+   write-only — saved to the server, checked nowhere here, and never
+   read back, exactly like the Gemini key above. */
+function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: string) => void }) {
+  const qc = useQueryClient();
+  const settings = useQuery({ queryKey: ["google-settings", userId], queryFn: () => aiService.getGoogleSettings(userId) });
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [redirectUri, setRedirectUri] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+  /* Prefill the two visible values once the saved settings arrive;
+     the secret input always starts empty (it is never read back). */
+  useEffect(() => {
+    if (!hydrated && settings.data) {
+      setClientId(settings.data.clientId);
+      setRedirectUri(settings.data.redirectUri);
+      setHydrated(true);
+    }
+  }, [settings.data, hydrated]);
+  const save = useMutation({
+    mutationFn: async () => await aiService.saveGoogleSettings(userId, {
+      clientId: clientId.trim(),
+      redirectUri: redirectUri.trim(),
+      ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
+    }),
+    onSuccess: () => { setClientSecret(""); setFormError(null); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in settings saved — “Continue with Google” is live ✦"); },
+    onError: (e) => setFormError(authErrorMessage(e)),
+  });
+  const remove = useMutation({
+    mutationFn: async () => await aiService.removeGoogleSettings(userId),
+    onSuccess: () => { setClientSecret(""); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in turned off — the login screen shows it as not set up."); },
+    onError: (e) => setFormError(authErrorMessage(e)),
+  });
+  const configured = settings.data?.configured ?? false;
+  const secretSaved = settings.data?.secretConfigured ?? false;
+  const pageAddress = typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "";
+  const inputCls = "w-full rounded-xl border px-4 py-2.5 text-sm";
+  const inputStyle = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
+  const labelCls = "mb-1.5 block text-xs font-bold tracking-wide uppercase";
+  return (
+    <div className="mt-4">
+      {settings.isPending ? <p className="text-sm" style={{ color: "var(--dim)" }}>Checking your Google sign-in settings…</p> : (
+        <>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+            {configured ? (
+              <><span className="font-bold" style={{ color: "var(--sage)" }}>● Google sign-in is ON.</span>{" "}
+              “Continue with Google” on the login screen sends people to Google, and Google sends them back here — the server verifies Google's ID token itself before issuing a normal WearWise session. New Google emails get a seeded account; an existing password account with the same verified email is linked, and password login keeps working.</>
+            ) : (
+              <>Google sign-in needs a free Google Cloud OAuth client — no client is configured yet, so the login screen shows “Google sign-in isn't set up yet”. Create one in Google Cloud Console (APIs &amp; Services → Credentials → Create OAuth client ID, type “Web application”), then paste its values here. The secret is stored only on the server and never shown again.</>
+            )}
+          </p>
+          <div className="mt-4 grid gap-4">
+            <div>
+              <label htmlFor="google-client-id" className={labelCls} style={{ color: "var(--dim)" }}>OAuth client ID</label>
+              <input id="google-client-id" {...FIELDS.saveGoogleSettings.clientId} value={clientId} onChange={(e) => setClientId(e.target.value)}
+                placeholder="1234567890-abc….apps.googleusercontent.com" autoComplete="off"
+                className={inputCls} style={inputStyle} />
+            </div>
+            <div>
+              <label htmlFor="google-client-secret" className={labelCls} style={{ color: "var(--dim)" }}>OAuth client secret</label>
+              <input id="google-client-secret" {...FIELDS.saveGoogleSettings.clientSecret} type="password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)}
+                placeholder={secretSaved ? "Saved on the server — paste a new one only to replace it" : "Paste the OAuth client secret"} autoComplete="off"
+                className={inputCls} style={inputStyle} />
+            </div>
+            <div>
+              <label htmlFor="google-redirect-uri" className={labelCls} style={{ color: "var(--dim)" }}>Authorized redirect URI</label>
+              <input id="google-redirect-uri" {...FIELDS.saveGoogleSettings.redirectUri} type="url" value={redirectUri} onChange={(e) => setRedirectUri(e.target.value)}
+                placeholder="https://vesh.in/" autoComplete="off"
+                className={inputCls} style={inputStyle} />
+              <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
+                Google returns people to this app's own page after sign-in, so the redirect URI is the address of this page on the public site (for the standalone site, its home address — e.g. https://vesh.in/). It must be registered word-for-word under “Authorized redirect URIs” in the Google Cloud Console, or Google refuses the sign-in. This page's address right now is {pageAddress} — use the public address if it differs.
+              </p>
+            </div>
+          </div>
+          {formError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{formError}</p> : null}
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" disabled={save.isPending} onClick={() => {
+              if (!clientId.trim()) { setFormError("Paste the OAuth client ID first — it's in Google Cloud Console → Credentials."); return; }
+              if (!redirectUri.trim()) { setFormError("Add the redirect URI — the app's own page address, registered in Google Cloud Console."); return; }
+              if (!clientSecret.trim() && !secretSaved) { setFormError("Paste the OAuth client secret too — it's stored on the server, never in the app."); return; }
+              setFormError(null); save.mutate();
+            }}
+              className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+              {save.isPending ? "Saving…" : configured ? "Update Google settings" : "Save & turn on Google sign-in"}
+            </button>
+            {configured ? (
+              <button type="button" disabled={remove.isPending} onClick={() => remove.mutate()} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+                {remove.isPending ? "Removing…" : "Turn off Google sign-in"}
+              </button>
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function ProfileDataControls({ userId, toast, isDemo, isGoogle, accountEmail, onDeleted }: { userId: number; toast: (m: string) => void; isDemo: boolean; isGoogle: boolean; accountEmail: string; onDeleted: () => void }) {
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState(false);
   const resetDemo = useMutation({
@@ -5023,10 +5154,17 @@ function ProfileDataControls({ userId, toast, isDemo, onDeleted }: { userId: num
               <span className="font-bold">Delete your whole account — not just the data.</span> Your profile, every session, wardrobe and stored photos, saved outfits, analyses, feedback, wear logs, challenges, loans and runway plans are permanently removed, and this email can register again as a brand-new account. This cannot be undone.
             </p>
             <div className="mt-3">
-              <label htmlFor="delete-account-password" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Confirm with your password</label>
-              <input id="delete-account-password" {...FIELDS.deleteAccount.password} type="password" value={acctPassword} onChange={(e) => setAcctPassword(e.target.value)}
-                autoComplete="current-password" placeholder="Your password"
-                className="w-full max-w-sm rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
+              <label htmlFor="delete-account-password" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>{isGoogle ? "Confirm by typing your account email" : "Confirm with your password"}</label>
+              {isGoogle ? (
+                <input id="delete-account-password" {...FIELDS.deleteAccount.password} type="email" value={acctPassword} onChange={(e) => setAcctPassword(e.target.value)}
+                  autoComplete="off" placeholder={accountEmail}
+                  className="w-full max-w-sm rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
+              ) : (
+                <input id="delete-account-password" {...FIELDS.deleteAccount.password} type="password" value={acctPassword} onChange={(e) => setAcctPassword(e.target.value)}
+                  autoComplete="current-password" placeholder="Your password"
+                  className="w-full max-w-sm rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
+              )}
+              {isGoogle ? <p className="mt-1.5 text-xs" style={{ color: "var(--faint)" }}>Your account signs in with Google and has no password, so typing your email is the confirmation instead.</p> : null}
             </div>
             {acctError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{acctError}</p> : null}
             <div className="mt-3 flex flex-wrap gap-2">
@@ -5040,7 +5178,7 @@ function ProfileDataControls({ userId, toast, isDemo, onDeleted }: { userId: num
   );
 }
 
-function Profile({ userId, name, email, onLogout, toast }: { userId: number; name: string; email: string; onLogout: () => void; toast: (m: string) => void }) {
+function Profile({ userId, name, email, authProvider, onLogout, toast }: { userId: number; name: string; email: string; authProvider?: string; onLogout: () => void; toast: (m: string) => void }) {
   const [dnaRound, setDnaRound] = useState(0);
   const dna = useQuery({ queryKey: ["dna", userId, dnaRound], queryFn: () => api.getStyleProfile({ userId }) });
   const insights = useInsights(userId);
@@ -5131,16 +5269,23 @@ function Profile({ userId, name, email, onLogout, toast }: { userId: number; nam
         <VisionKeySettings userId={userId} toast={toast} />
       </section>
 
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Google Sign-In settings">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Sign-In — Google</h2>
+        <GoogleSignInSettings userId={userId} toast={toast} />
+      </section>
+
       <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Your data controls">
         <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Your Data — Export, Reset, Delete</h2>
         <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Your wardrobe is private to your account. Export it any time, reset the demo to its initial state, permanently delete everything wardrobe-related — or delete the account itself.</p>
-        <ProfileDataControls userId={userId} toast={toast} isDemo={email === "satyajeet@demo.wearwise"} onDeleted={onLogout} />
+        <ProfileDataControls userId={userId} toast={toast} isDemo={email === "satyajeet@demo.wearwise"} isGoogle={authProvider === "google"} accountEmail={email} onDeleted={onLogout} />
       </section>
 
       <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t pt-6" style={{ borderColor: "var(--border)" }}>
         <p className="text-sm" style={{ color: "var(--dim)" }}>{email === "satyajeet@demo.wearwise"
           ? "Signed in to the shared demo account (no password). Your wardrobe, outfits and verdicts are saved to it — create your own account from the login screen for a private one."
-          : "Signed in with your password account, protected by a server session. Your wardrobe, outfits and verdicts are saved to your account."}</p>
+          : authProvider === "google"
+            ? "Signed in with Google — this account has no password; Google verifies it's you and WearWise protects it with the same server session as every account. Your wardrobe, outfits and verdicts are saved to your account."
+            : "Signed in with your password account, protected by a server session. Your wardrobe, outfits and verdicts are saved to your account."}</p>
         <button type="button" onClick={onLogout} className="btn-lift rounded-full border px-6 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>Log Out</button>
       </div>
     </div>
@@ -5160,7 +5305,7 @@ const FEATURE_NAV: Array<[View, string]> = [
   ["edge", "Unique Edge"], ["intelligence", "Intelligence"],
 ];
 
-type SessionUser = { id: number; name: string; email: string };
+type SessionUser = { id: number; name: string; email: string; authProvider?: string };
 
 function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: SessionUser | null) => void }) {
   const qc = useQueryClient();
@@ -5223,6 +5368,45 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     onSuccess: () => { setResetError(null); setResetStage("done"); },
     onError: (e) => setResetError(authErrorMessage(e)),
   });
+
+  /* Google sign-in (OAuth 2.0, server-side flow): the login screen
+     asks the server whether a Google OAuth client is configured —
+     when it isn't, the button shows "Google sign-in isn't set up
+     yet" instead of failing. Starting sends the browser to Google's
+     own sign-in page; Google returns to this same page with a code
+     the effect below hands to the server to exchange and verify. */
+  const googleStatus = useQuery({ queryKey: ["google-auth-status"], queryFn: () => api.getGoogleAuthStatus({}) });
+  const googleStartMut = useMutation({
+    mutationFn: async () => await api.startGoogleAuth({}),
+    onSuccess: (d) => { window.location.href = d.url; },
+    onError: (e) => setAuthError(authErrorMessage(e)),
+  });
+  const googleCallbackMut = useMutation({
+    mutationFn: async (a: { code: string; state: string }) => await api.googleSignIn(a),
+    onSuccess: handleAuthSuccess,
+    onError: (e) => { setAuthError(authErrorMessage(e)); setAuthOpen(true); },
+  });
+  const googleHandledRef = useRef(false);
+  useEffect(() => {
+    if (googleHandledRef.current) return;
+    googleHandledRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    const state = params.get("state");
+    const oauthError = params.get("error");
+    if (!code && !oauthError) return;
+    for (const k of ["code", "state", "error", "scope", "authuser", "prompt"]) params.delete(k);
+    const qs = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash);
+    if (oauthError || !code || !state) {
+      setAuthError("Google sign-in was cancelled before it finished — try again, or use your email and password.");
+      setAuthOpen(true);
+      return;
+    }
+    googleCallbackMut.mutate({ code, state });
+    // Run once on mount by design (the ref above also guards it).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const go = (v: View) => {
     if (APP_VIEWS.includes(v) && !user) { setAuthOpen(true); return; }
@@ -5327,7 +5511,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
         {user && view === "edge" ? <UniqueEdge userId={user.id} go={go} toast={toast} /> : null}
         {user && view === "intelligence" ? <Intelligence userId={user.id} go={go} toast={toast} /> : null}
         {view === "brands" ? <Brands userId={user?.id ?? null} go={go} /> : null}
-        {user && view === "profile" ? <Profile userId={user.id} name={user.name} email={user.email} onLogout={logout} toast={toast} /> : null}
+        {user && view === "profile" ? <Profile userId={user.id} name={user.name} email={user.email} authProvider={user.authProvider} onLogout={logout} toast={toast} /> : null}
         {!user && APP_VIEWS.includes(view) ? (
           <div className="mx-auto max-w-md px-5 py-20 text-center">
             <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Log in to open your wardrobe.</p>
@@ -5394,7 +5578,9 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
       <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); }} busy={loginMut.isPending || demoMut.isPending} error={authError}
         onLogin={(a) => loginMut.mutate(a)} onDemo={() => demoMut.mutate()}
         onForgot={(email) => forgotMut.mutate(email)} onReset={(a) => resetMut.mutate(a)}
-        resetBusy={forgotMut.isPending || resetMut.isPending} resetError={resetError} resetStage={resetStage} />
+        resetBusy={forgotMut.isPending || resetMut.isPending} resetError={resetError} resetStage={resetStage}
+        onGoogle={() => googleStartMut.mutate()} googleConfigured={googleStatus.data?.configured ?? null}
+        googleBusy={googleStartMut.isPending || googleCallbackMut.isPending} />
       <Toast msg={toastMsg} />
     </div>
   );
@@ -5428,7 +5614,7 @@ export function App() {
         setSessionToken(null);
         setUser(null);
         safeStore.remove("ww-user");
-      } else if (!user || d.profile.id !== user.id) {
+      } else if (!user || d.profile.id !== user.id || user.authProvider !== d.profile.authProvider) {
         setUser(d.profile);
         safeStore.set("ww-user", JSON.stringify(d.profile));
       }

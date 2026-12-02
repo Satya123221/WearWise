@@ -1442,7 +1442,14 @@ function roiForItem(item: ItemOut, items: ItemOut[]) {
   };
 }
 
-const profileSchema = z.object({ id: z.number(), name: z.string(), email: z.string() });
+const profileSchema = z.object({
+  id: z.number(), name: z.string(), email: z.string(),
+  /* password | demo | google — how this account signs in. The
+     client uses it for honest account copy (and to offer Google
+     accounts an email-typed account-deletion confirmation instead
+     of a password they don't have). */
+  authProvider: z.string(),
+});
 
 /* ------------------------------------------------------------------ */
 /* Production auth — passwords + server-side sessions                  */
@@ -1618,6 +1625,168 @@ async function recordResetFailure(db: Db, email: string): Promise<void> {
   `);
 }
 
+/* ------------------------------------------------------------------ */
+/* Google sign-in — OAuth 2.0 authorization-code flow                  */
+/*                                                                     */
+/* startGoogleAuth mints a random state + nonce (only the state's      */
+/* SHA-256 hash is stored, 10-minute TTL, single-use) and returns      */
+/* Google's authorization URL; the browser goes to Google, and         */
+/* Google returns to the redirect URI — the app page itself — with     */
+/* ?code=…&state=…. The client hands both to googleSignIn, which       */
+/* consumes the state, exchanges the code at Google's token endpoint   */
+/* with the server-side client secret, and verifies the returned ID    */
+/* token WITH GOOGLE (the tokeninfo endpoint validates the signature   */
+/* and expiry; this server then checks audience, issuer, verified      */
+/* email and the nonce itself). The email and name used for sign-in    */
+/* come only from that verified token — never from the client.         */
+/*                                                                     */
+/* Credentials live in app_settings (Profile → Google Sign-In          */
+/* Settings): the client ID (public by design in OAuth — the one       */
+/* value a settings action may show), the client secret and the        */
+/* redirect URI. The secret is never returned by any action and        */
+/* never enters the client bundle. Until all three are saved, the      */
+/* login screen shows "Google sign-in isn't set up yet" instead of a   */
+/* broken button.                                                      */
+/*                                                                     */
+/* Rate limiting (issue 10) covers this flow too: failed callbacks     */
+/* count against a shared "google-callback" bucket in the same         */
+/* login_attempts table (5 failures in 15 minutes locks Google         */
+/* sign-in for 15 minutes), and once an email is verified its own      */
+/* lockout is honoured — a locked email cannot be signed into via      */
+/* Google either, and failures after verification count against it.    */
+/* Every callback error is the same generic message, so a response     */
+/* never reveals whether an email has an account.                      */
+/* ------------------------------------------------------------------ */
+
+const GOOGLE_CLIENT_ID_SETTING = "google_oauth_client_id";
+const GOOGLE_CLIENT_SECRET_SETTING = "google_oauth_client_secret";
+const GOOGLE_REDIRECT_URI_SETTING = "google_oauth_redirect_uri";
+const GOOGLE_STATE_TTL_MS = 10 * 60_000;
+const GOOGLE_CALLBACK_BUCKET = "google-callback";
+const GOOGLE_FAILED_MESSAGE = "Google sign-in didn't work — try again, or use your email and password.";
+const GOOGLE_NOT_CONFIGURED_MESSAGE = "Google sign-in isn't set up yet — it needs a (free) Google Cloud OAuth client. Add the client ID and secret under Profile → Google Sign-In Settings.";
+
+type GoogleOAuthConfig = { clientId: string; clientSecret: string; redirectUri: string };
+
+async function getGoogleOAuthConfig(db: Db): Promise<GoogleOAuthConfig | null> {
+  const clientId = await getSetting(db, GOOGLE_CLIENT_ID_SETTING);
+  const clientSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+  const redirectUri = await getSetting(db, GOOGLE_REDIRECT_URI_SETTING);
+  if (!clientId || !clientSecret || !redirectUri) return null;
+  return { clientId, clientSecret, redirectUri };
+}
+
+/* Signs a user in from a VERIFIED Google identity (email + name +
+   subject id out of an ID token Google itself validated). Shared by
+   the real callback and nothing else — there is no path into this
+   function that skips verification. Rules:
+   - the demo account can never be claimed or linked via Google;
+   - an email whose sign-ins are locked stays locked;
+   - an existing account signs in as-is: a password account keeps
+     password login and gains the Google link (its google_sub is set
+     on first link; a later sign-in with a different Google subject
+     for the same email is refused);
+   - a new email creates a Google account (no password) seeded with
+     the same real branded wardrobe register seeds. */
+async function completeGoogleSignIn(
+  db: Db,
+  identity: { email: string; name: string; sub: string },
+): Promise<{ profile: typeof schema.profiles.$inferSelect; seeded: boolean }> {
+  const email = identity.email;
+  if (email === DEMO_EMAIL) throw new Error(GOOGLE_FAILED_MESSAGE);
+  const attemptRows = await db.select().from(schema.loginAttempts)
+    .where(eq(schema.loginAttempts.email, email)).limit(1);
+  if (attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now()) {
+    throw new Error(LOGIN_LOCKED_MESSAGE);
+  }
+  const rows = await db.select().from(schema.profiles)
+    .where(eq(schema.profiles.email, email)).limit(1);
+  const existing = rows[0];
+  if (existing) {
+    if (existing.authProvider === "demo") {
+      await recordLoginFailure(db, email);
+      throw new Error(GOOGLE_FAILED_MESSAGE);
+    }
+    if (existing.googleSub && existing.googleSub !== identity.sub) {
+      await recordLoginFailure(db, email);
+      throw new Error(GOOGLE_FAILED_MESSAGE);
+    }
+    if (!existing.googleSub) {
+      await db.update(schema.profiles).set({ googleSub: identity.sub })
+        .where(eq(schema.profiles.id, existing.id));
+    }
+    await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
+    return { profile: { ...existing, googleSub: identity.sub }, seeded: false };
+  }
+  const name = identity.name.trim() || email.split("@")[0] || "Friend";
+  const inserted = await db.insert(schema.profiles).values({
+    name, email, passwordHash: null, authProvider: "google", googleSub: identity.sub,
+  }).returning();
+  const profile = inserted[0];
+  if (!profile) throw new Error(GOOGLE_FAILED_MESSAGE);
+  await seedNewAccount(db, profile.id);
+  await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
+  return { profile, seeded: true };
+}
+
+/* Verifies a Google ID token with Google and returns the identity
+   claims this app trusts. The tokeninfo endpoint validates the
+   token's signature and expiry against Google's own keys; on top of
+   that this checks the audience (must be THIS app's OAuth client),
+   the issuer, that the email is Google-verified, and the nonce
+   minted by startGoogleAuth. Returns null for anything invalid,
+   expired, forged or meant for another app — the caller turns every
+   one of those into the same generic refusal. */
+async function verifyGoogleIdToken(
+  idToken: string,
+  config: GoogleOAuthConfig,
+  expectedNonce: string,
+): Promise<{ email: string; name: string; sub: string } | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8_000);
+  let claims: Record<string, unknown> | null = null;
+  try {
+    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
+      signal: ctrl.signal,
+    });
+    if (res.status !== 200) return null;
+    claims = (await res.json()) as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!claims) return null;
+  const aud = typeof claims.aud === "string" ? claims.aud : "";
+  const iss = typeof claims.iss === "string" ? claims.iss : "";
+  const sub = typeof claims.sub === "string" ? claims.sub : "";
+  const emailRaw = typeof claims.email === "string" ? claims.email : "";
+  const exp = Number(claims.exp);
+  if (aud !== config.clientId) return null;
+  if (iss !== "accounts.google.com" && iss !== "https://accounts.google.com") return null;
+  if (!sub || !emailRaw || !Number.isFinite(exp) || exp * 1000 <= now()) return null;
+  if (claims.email_verified !== true && claims.email_verified !== "true") return null;
+  /* The nonce binds this token to the flow startGoogleAuth began.
+     tokeninfo echoes the token's claims; when it omits the nonce,
+     read it from the (already Google-validated) token payload. */
+  let nonce = typeof claims.nonce === "string" ? claims.nonce : "";
+  if (!nonce) {
+    try {
+      const payloadPart = idToken.split(".")[1] ?? "";
+      const b64 = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(atob(padded)) as Record<string, unknown>;
+      nonce = typeof payload.nonce === "string" ? payload.nonce : "";
+    } catch { nonce = ""; }
+  }
+  if (!nonce || nonce !== expectedNonce) return null;
+  return {
+    email: emailRaw.trim().toLowerCase(),
+    name: typeof claims.name === "string" ? claims.name : "",
+    sub,
+  };
+}
+
 /* sessionToken is optional in the schema only because the client
    attaches it automatically at the transport layer (see api.ts);
    requireAuth rejects any call where it is missing or invalid, so
@@ -1749,7 +1918,7 @@ export const Actions = {
       const session = await issueSession(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email },
+        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: true, needsRealUpgrade: false,
       };
@@ -1790,6 +1959,17 @@ export const Actions = {
       if (profile.authProvider === "demo" || email === DEMO_EMAIL) {
         throw new Error("That's the one-tap demo account — use “Continue with the demo account”, or create your own account with a password.");
       }
+      if (profile.authProvider === "google") {
+        /* A Google-created account has no password, so the claim
+           branch below must never treat it as a claimable pre-auth
+           account — anyone who knew the email could otherwise set a
+           password and take it over. (An account that linked Google
+           AFTER creating a password keeps its hash and never reaches
+           this branch.) Same generic message + failure count as any
+           bad sign-in: nothing reveals the account exists. */
+        await recordLoginFailure(db, email);
+        throw new Error(LOGIN_FAILED_MESSAGE);
+      }
       let claimed = false;
       if (!profile.passwordHash) {
         /* Pre-auth account (created under name + email demo sign-in):
@@ -1815,7 +1995,7 @@ export const Actions = {
       const needsRealUpgrade = claimed ? false : await needsRealUpgradeFor(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email },
+        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: false, needsRealUpgrade,
       };
@@ -1853,7 +2033,7 @@ export const Actions = {
       const needsRealUpgrade = seeded ? false : await needsRealUpgradeFor(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email },
+        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded, needsRealUpgrade,
       };
@@ -1891,7 +2071,208 @@ export const Actions = {
       const profiles = await db.select().from(schema.profiles)
         .where(eq(schema.profiles.id, session.userId)).limit(1);
       const p = profiles[0];
-      return { profile: p ? { id: p.id, name: p.name, email: p.email } : null };
+      return { profile: p ? { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider } : null };
+    },
+  }),
+
+  getGoogleAuthStatus: defineAction({
+    description: "Google sign-in availability for the login screen: whether a Google OAuth client is configured server-side, plus the client ID (public by design in OAuth). The client secret is never returned by any action. When this reports not configured, the login screen shows “Google sign-in isn't set up yet” instead of a broken button.",
+    request: z.object({}),
+    response: z.object({ configured: z.boolean(), clientId: z.string().nullable() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const config = await getGoogleOAuthConfig(db);
+      return { configured: config !== null, clientId: config?.clientId ?? null };
+    },
+  }),
+
+  startGoogleAuth: defineAction({
+    description: "Begins Google sign-in (OAuth 2.0 authorization-code flow): mints a random state + nonce, stores only the state's SHA-256 hash server-side (10 minutes, single-use), and returns Google's authorization URL for the browser to open. Fails with a plain not-set-up message when no Google OAuth client is configured.",
+    request: z.object({}),
+    response: z.object({ url: z.string() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const config = await getGoogleOAuthConfig(db);
+      if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
+      /* Opportunistic cleanup of expired states, then mint a fresh
+         single-use state + nonce pair for this attempt. */
+      await db.delete(schema.googleOauthStates)
+        .where(sql`${schema.googleOauthStates.expiresAt} <= ${now()}`);
+      const state = randomToken();
+      const nonce = randomToken();
+      await db.insert(schema.googleOauthStates).values({
+        stateHash: await sha256Hex(state),
+        nonce,
+        createdAt: new Date(),
+        expiresAt: new Date(now() + GOOGLE_STATE_TTL_MS),
+      });
+      const params = new URLSearchParams({
+        client_id: config.clientId,
+        redirect_uri: config.redirectUri,
+        response_type: "code",
+        scope: "openid email profile",
+        state,
+        nonce,
+        access_type: "online",
+        prompt: "select_account",
+      });
+      return { url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` };
+    },
+  }),
+
+  googleSignIn: defineAction({
+    description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token with Google (audience, issuer, expiry, verified email and nonce are all checked), then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message and counts toward the login rate limit.",
+    request: z.object({
+      code: z.string().min(1).max(4096),
+      state: z.string().min(1).max(200),
+    }),
+    response: authResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const config = await getGoogleOAuthConfig(db);
+      if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
+      /* Rate limiting (issue 10) applies to Google callbacks too:
+         five failed callbacks inside 15 minutes locks the flow for
+         15 minutes, exactly like five failed password sign-ins. */
+      const bucketRows = await db.select().from(schema.loginAttempts)
+        .where(eq(schema.loginAttempts.email, GOOGLE_CALLBACK_BUCKET)).limit(1);
+      if (bucketRows[0]?.lockedUntil && bucketRows[0].lockedUntil.getTime() > now()) {
+        throw new Error(LOGIN_LOCKED_MESSAGE);
+      }
+      const fail = async (): Promise<never> => {
+        await recordLoginFailure(db, GOOGLE_CALLBACK_BUCKET);
+        throw new Error(GOOGLE_FAILED_MESSAGE);
+      };
+      /* State first: it must be one startGoogleAuth minted, unexpired
+         and unused. It is consumed (deleted) before the exchange, so
+         no callback — successful or not — can ever be replayed. */
+      const stateHash = await sha256Hex(args.state);
+      const stateRows = await db.select().from(schema.googleOauthStates)
+        .where(eq(schema.googleOauthStates.stateHash, stateHash)).limit(1);
+      const stateRow = stateRows[0];
+      if (!stateRow) return fail();
+      await db.delete(schema.googleOauthStates)
+        .where(eq(schema.googleOauthStates.stateHash, stateHash));
+      if (stateRow.expiresAt.getTime() <= now()) return fail();
+      /* Exchange the code for tokens. The client secret never leaves
+         the server; Google's own errors (bad code, wrong client,
+         mismatched redirect URI) all become the same refusal. */
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      let idToken: string | null = null;
+      try {
+        const res = await fetch("https://oauth2.googleapis.com/token", {
+          method: "POST",
+          signal: ctrl.signal,
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            code: args.code,
+            client_id: config.clientId,
+            client_secret: config.clientSecret,
+            redirect_uri: config.redirectUri,
+            grant_type: "authorization_code",
+          }).toString(),
+        });
+        if (res.status === 200) {
+          const body = (await res.json()) as { id_token?: unknown };
+          idToken = typeof body.id_token === "string" ? body.id_token : null;
+        }
+      } catch { idToken = null; } finally {
+        clearTimeout(timer);
+      }
+      if (!idToken) return fail();
+      const identity = await verifyGoogleIdToken(idToken, config, stateRow.nonce);
+      if (!identity) return fail();
+      let outcome: { profile: typeof schema.profiles.$inferSelect; seeded: boolean };
+      try {
+        outcome = await completeGoogleSignIn(db, identity);
+      } catch (e) {
+        /* The verified-email lockout keeps login's own locked
+           message; demo / sub-mismatch refusals already recorded
+           their per-email failure inside completeGoogleSignIn and
+           surface as the generic Google failure. */
+        if (e instanceof Error && e.message === LOGIN_LOCKED_MESSAGE) throw e;
+        return fail();
+      }
+      const session = await issueSession(db, outcome.profile.id);
+      const needsRealUpgrade = outcome.seeded ? false : await needsRealUpgradeFor(db, outcome.profile.id);
+      ctx.invalidateQueries();
+      const p = outcome.profile;
+      return {
+        profile: { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider },
+        sessionToken: session.token, sessionExpiresAt: session.expiresAt,
+        seeded: outcome.seeded, needsRealUpgrade,
+      };
+    },
+  }),
+
+  getGoogleSettings: defineAction({
+    description: "Google Sign-In settings: reports whether Google sign-in is configured, the OAuth client ID and the redirect URI (both safe to show — the client ID is public by design in OAuth). The client secret is never returned — only whether one is saved.",
+    request: z.object({ ...authFields }),
+    response: z.object({
+      configured: z.boolean(),
+      clientId: z.string(),
+      redirectUri: z.string(),
+      secretConfigured: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const clientId = (await getSetting(db, GOOGLE_CLIENT_ID_SETTING)) ?? "";
+      const redirectUri = (await getSetting(db, GOOGLE_REDIRECT_URI_SETTING)) ?? "";
+      const secret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      return {
+        configured: Boolean(clientId && redirectUri && secret),
+        clientId, redirectUri, secretConfigured: Boolean(secret),
+      };
+    },
+  }),
+
+  saveGoogleSettings: defineAction({
+    description: "Google Sign-In settings: saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all.",
+    request: z.object({
+      ...authFields,
+      clientId: z.string().min(10).max(200),
+      clientSecret: z.string().max(200).optional(),
+      redirectUri: z.string().url().max(500),
+    }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const clientId = args.clientId.trim();
+      if (!clientId.endsWith(".apps.googleusercontent.com")) {
+        throw new Error("That doesn't look like a Google OAuth client ID — it ends in .apps.googleusercontent.com. Nothing was saved.");
+      }
+      const redirectUri = args.redirectUri.trim();
+      if (!redirectUri.startsWith("https://") && !redirectUri.startsWith("http://localhost")) {
+        throw new Error("The redirect URI must start with https:// (or http://localhost for local testing) — Google requires the same value in the Cloud Console. Nothing was saved.");
+      }
+      const newSecret = args.clientSecret?.trim() ?? "";
+      const existingSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      if (!newSecret && !existingSecret) {
+        throw new Error("Paste the OAuth client secret too — Google sign-in can't run without it. It's stored only on the server and never shown again.");
+      }
+      await setSetting(db, GOOGLE_CLIENT_ID_SETTING, clientId);
+      await setSetting(db, GOOGLE_REDIRECT_URI_SETTING, redirectUri);
+      if (newSecret) await setSetting(db, GOOGLE_CLIENT_SECRET_SETTING, newSecret);
+      ctx.invalidateQueries();
+      return { ok: true, configured: true };
+    },
+  }),
+
+  removeGoogleSettings: defineAction({
+    description: "Google Sign-In settings: removes the stored Google OAuth client ID, secret and redirect URI, turning Google sign-in off (the login screen goes back to “Google sign-in isn't set up yet”). Accounts already created or linked through Google are untouched.",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_CLIENT_ID_SETTING));
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_CLIENT_SECRET_SETTING));
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_REDIRECT_URI_SETTING));
+      ctx.invalidateQueries();
+      return { ok: true, configured: false };
     },
   }),
 
@@ -1906,9 +2287,14 @@ export const Actions = {
         .where(eq(schema.profiles.email, email)).limit(1);
       const profile = rows[0];
       /* Only real password accounts can reset. The demo account is
-         passwordless by design, and unknown emails get the identical
-         silent success — nothing distinguishes the three cases. */
-      if (profile && profile.authProvider !== "demo" && email !== DEMO_EMAIL) {
+         passwordless by design; a Google-only account (no password
+         hash) has no password to reset either — an emailed code
+         must never become a back door that bolts a password onto
+         it. (A password account that later linked Google keeps its
+         hash and resets normally.) Unknown emails get the identical
+         silent success — nothing distinguishes the cases. */
+      if (profile && profile.authProvider !== "demo" && email !== DEMO_EMAIL
+        && (profile.authProvider !== "google" || profile.passwordHash)) {
         const attemptRows = await db.select().from(schema.resetAttempts)
           .where(eq(schema.resetAttempts.email, email)).limit(1);
         const locked = Boolean(attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now());
@@ -2116,7 +2502,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
       const p = rows[0];
-      return { profile: p ? { id: p.id, name: p.name, email: p.email } : null };
+      return { profile: p ? { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider } : null };
     },
   }),
 
@@ -5030,7 +5416,7 @@ export const Actions = {
   }),
 
   deleteAccount: defineAction({
-    description: "True account deletion (AUDIT issue 12): after password confirmation, permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) — and reports exactly what was deleted. The shared demo account cannot be deleted this way.",
+    description: "True account deletion (AUDIT issue 12): after confirmation — the account password, or for a Google account (which has no password) typing the account email — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) — and reports exactly what was deleted. The shared demo account cannot be deleted this way.",
     request: z.object({ ...authFields, password: z.string().min(1).max(200) }),
     response: deleteAccountResponse,
     async handler(ctx, args): Promise<z.infer<typeof deleteAccountResponse>> {
@@ -5043,9 +5429,19 @@ export const Actions = {
       if (profile.authProvider === "demo" || profile.email === DEMO_EMAIL) {
         throw new Error("The shared demo account can't be deleted — it's the one-tap account everyone tries. Create your own account if you'd like one you can delete.");
       }
-      /* Password confirmation is the gate: a stolen session alone
-         must not be enough to erase an account. */
-      if (!profile.passwordHash || !(await verifyPassword(args.password, profile.passwordHash))) {
+      /* Confirmation is the gate: a stolen session alone must not be
+         enough to erase an account. Password accounts confirm with
+         their password; a Google account has no password, so it
+         confirms by typing its own account email instead. */
+      if (profile.passwordHash) {
+        if (!(await verifyPassword(args.password, profile.passwordHash))) {
+          throw new Error("Incorrect password — account not deleted.");
+        }
+      } else if (profile.authProvider === "google") {
+        if (args.password.trim().toLowerCase() !== profile.email) {
+          throw new Error("Type your account email exactly to confirm — account not deleted.");
+        }
+      } else {
         throw new Error("Incorrect password — account not deleted.");
       }
       const countOf = async (rows: Array<{ id: number }>) => rows.length;

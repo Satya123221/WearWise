@@ -220,6 +220,46 @@ Password reset + true account deletion — **added 2026-12-02**
     key-verification call was verified against Google with a
     deliberately invalid key, which Google rejected).
 
+**Google sign-in — added 2026-12-02 (post-audit feature pass, not a
+ranked issue).** "Continue with Google" runs the standard OAuth 2.0
+authorization-code flow server-side (`startGoogleAuth` /
+`googleSignIn`): a random state + nonce (only the state's SHA-256
+hash stored, migration 0014, 10-minute single-use), a code exchange
+at Google's token endpoint with the server-side client secret, and
+ID-token verification WITH Google (tokeninfo validates signature +
+expiry; the server then checks audience = this app's client ID,
+issuer, verified email and the nonce). The identity comes only from
+the verified token. A verified email signs into its existing
+account (a password account is linked via `profiles.google_sub`
+and keeps password login), creates + seeds a Google account when
+new, and can never claim or link the demo account. Callback
+failures rate-limit exactly like login (a shared bucket in
+`login_attempts`; a verified email's own lockout is honoured too),
+and every callback error is one generic message. Two takeover
+holes the new account type would otherwise have opened were closed
+in the same pass: password login's pre-auth claim branch can no
+longer claim a Google account (it has no hash), and password reset
+can't bolt a password onto a Google-only account; Google accounts
+delete via an email-typed confirmation instead of a password.
+Credentials live in `app_settings` (Profile → Google Sign-In
+Settings); the secret is never returned by any action. Verified in
+the sandbox: unconfigured status + not-set-up error, settings
+save/get/remove with the secret absent from every response, a
+well-formed Google authorization URL, forged-state refusal, a real
+state + bogus code refused by Google's live token endpoint,
+consumed-state replay refused, 5 failed callbacks → the standard
+lockout message, and register/login/demo/logout regressions.
+NOT verified: the positive path — a real Google-verified token
+creating/linking an account and issuing its session — because no
+Google OAuth client exists yet, so no genuine Google ID token can
+be produced. That path shares `seedNewAccount` / `issueSession`
+with the verified register flow, but it is NOT exercised, and no
+real Google sign-in should be claimed until a free Google Cloud
+OAuth client is created, its credentials saved in the app, the
+app's page address (e.g. https://vesh.in/ on the standalone site)
+registered as the authorized redirect URI, and a real Google
+account has signed in end to end.
+
 ## Low priority issues
 
 13. Health dimensions use floor clamps (min 15–22) so a terrible
@@ -249,7 +289,10 @@ labelled in the UI, all behind provider seams.
 Real LLM (Ask WearWise is still an intent router), embeddings,
 live product APIs (Tier 4, deliberately deferred). Account
 deletion and password reset landed 2026-12-02; production auth
-landed 2026-11-16; live weather landed 2026-12-02.
+landed 2026-11-16; live weather landed 2026-12-02; Google sign-in
+landed 2026-12-02 (flow built + refusal paths verified; the first
+real sign-in awaits a Google Cloud OAuth client — see issue 12's
+addendum).
 
 ## Technical debt
 
@@ -267,10 +310,16 @@ are fixed (2026-12-02 — see issue 12). Passwords are
 PBKDF2-hashed, session tokens are stored only as SHA-256 hashes,
 and logout revokes server-side. Reset codes are stored only as
 SHA-256 hashes, expire in 10 minutes, are single-use, and their
-verification throttles like login. One secret can now exist: the
-user's own Gemini API key, stored server-side in `app_settings`,
-verified against Google before storage, never returned by any
-action and never in the client bundle. Otherwise: all inputs Zod-validated with length/range caps,
+verification throttles like login. Two server-side secrets can now exist: the
+user's own Gemini API key, and the Google OAuth client secret
+behind Google sign-in (added 2026-12-02) — both stored only in
+`app_settings`, never returned by any action (settings report only
+whether one is configured; the OAuth client ID, public by design,
+is the one value shown) and never in the client bundle. Google
+sign-in itself is verified with Google server-side and rate-limited
+like login — see the Google addendum under issue 12 for its design
+and the one path (a real verified-token sign-in) still unverified
+for want of a real OAuth client. Otherwise: all inputs Zod-validated with length/range caps,
 no user HTML is rendered (React escaping + no `dangerouslySetInnerHTML`
 in the client). Uploaded wardrobe photos ARE stored since 2026-11-28
 (migration 0010): the client downscales them (1200px, JPEG) and the

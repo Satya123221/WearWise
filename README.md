@@ -110,6 +110,22 @@ derived from the wardrobe rows, never stored as frozen counters.
   account deletion landed 2026-12-02 — see **AUDIT.md** for the full
   senior technical audit (health scores, AI capability matrix,
   ranked issues, fix order).
+- **Google sign-in** (2026-12-02): "Continue with Google" runs the
+  standard OAuth 2.0 flow server-side — Google verifies the identity,
+  the server verifies Google's ID token (audience, issuer, expiry,
+  verified email, nonce) before issuing the same 30-day session; a
+  new Google email gets a seeded account, an existing password
+  account with the same verified email is linked and keeps password
+  login, and the demo account can never be claimed via Google. It is
+  **not live yet**: no Google Cloud OAuth client exists. To turn it
+  on, create a free OAuth client (Web application) in Google Cloud
+  Console, register the app's own page address as the Authorized
+  redirect URI (for the standalone site that's its home address,
+  e.g. `https://vesh.in/`), and save the client ID + secret in the
+  app under Profile → Google Sign-In Settings. Until then the login
+  screen honestly shows "Google sign-in isn't set up yet" — the flow
+  and every refusal path are built and sandbox-verified, but no real
+  Google sign-in has been exercised.
 
 ---
 
@@ -119,8 +135,8 @@ This zip is the complete, current WearWise source (including saved
 uploaded clothes photos, the six new Unique Edge features —
 Swap & Lend Circle, Wash & Care Coach, Event Runway Planner, Style
 Time Machine, No-Buy Challenge and Rewear Impact Score — the
-2026-11-30 upload upgrade and the 2026-12-02 live weather, real AI
-scan and finished auth), in one
+2026-11-30 upload upgrade, the 2026-12-02 live weather, real AI
+scan and finished auth, and the 2026-12-02 Google sign-in), in one
 `wearwise/` folder. To put it on GitHub:
 
 1. Unzip it, then go to <https://github.com/new> and create an empty
@@ -197,15 +213,17 @@ bun run build       # builds server actions and the client bundle
   `no_buy_challenges`, `resisted_purchases` and `runway_plans`
   tables, `wears_since_wash` on wardrobe items, and the
   `password_resets`, `reset_attempts` and `app_settings` tables) and
-  migrations 0001–0013 (0008 adds production auth, 0009 adds login
+  migrations 0001–0014 (0008 adds production auth, 0009 adds login
   attempts, 0010 adds the wardrobe photo key, 0011 adds the swap /
   wash / runway / no-buy tables, 0012 initialises the wash spread
   for existing rows, 0013 adds password-reset, reset-attempt and
-  app-settings tables).
-- No environment variables are needed (see `.env.example`); the one
-  optional key — a Google Gemini API key for the real vision scan —
-  is saved in the app (Profile → AI Scan Settings), never as an
-  env var.
+  app-settings tables, 0014 adds the Google `google_sub` link and
+  the `google_oauth_states` table).
+- No environment variables are needed (see `.env.example`); the two
+  optional keys — a Google Gemini API key for the real vision scan
+  (Profile → AI Scan Settings) and the Google OAuth client ID +
+  secret behind "Continue with Google" (Profile → Google Sign-In
+  Settings) — are saved in the app, never as env vars.
 
 Note: the client talks to the server actions through
 `@hatch/space-sdk`, Muse's hosting SDK. Running WearWise fully

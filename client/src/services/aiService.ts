@@ -329,6 +329,22 @@ export const aiService = {
     return api.removeVisionKey({ userId });
   },
 
+  /** Google Sign-In settings: configuration state only — the client
+      ID and redirect URI may be shown; the client secret is
+      server-side only and never comes back (only whether one is
+      saved). */
+  async getGoogleSettings(userId: number) {
+    return api.getGoogleSettings({ userId });
+  },
+
+  async saveGoogleSettings(userId: number, input: { clientId: string; clientSecret?: string; redirectUri: string }) {
+    return api.saveGoogleSettings({ userId, ...input });
+  },
+
+  async removeGoogleSettings(userId: number) {
+    return api.removeGoogleSettings({ userId });
+  },
+
   /** Demo Mode (§20): restore the original demo wardrobe + history. */
   async resetDemoWardrobe(userId: number) {
     return api.resetDemoWardrobe({ userId });

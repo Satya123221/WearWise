@@ -114,8 +114,11 @@ Wardrobe rows → Style DNA + Preference weights + AI Memory
 - **Buy/Skip**: verdicts now show Wardrobe ROI + AI Confidence next
   to the existing breakdown.
 - **Profile**: Export / Reset Demo / Delete My Data controls, plus
-  (2026-12-02) true Delete My Account (password-confirmed) and the
-  AI Scan Settings section for the Gemini vision key.
+  (2026-12-02) true Delete My Account (password-confirmed; Google
+  accounts confirm by typing their email), the AI Scan Settings
+  section for the Gemini vision key, and the Google Sign-In
+  Settings section for the OAuth client behind "Continue with
+  Google" (see the Google sign-in bullet under Security).
 - **Ask WearWise**: routes ROI, health, evolution, confidence and
   memory questions to the Intelligence hub; buy questions still route
   to the full purchase pipeline (analysis + duplicates + gaps + ROI).
@@ -162,6 +165,7 @@ no UI redesign, no new state silo:
 `exportMyData` includes them. See `docs/DATA-PLAN.md` for the full
 per-feature data plan and the sandbox verification of this wave.
 
+
 ## Security & privacy foundations (§22)
 
 - Production authentication (2026-11-16, migration 0008): email +
@@ -183,11 +187,14 @@ per-feature data plan and the sandbox verification of this wave.
   bullet below), closing the last open auth items in AUDIT.md.
 - All inputs are validated with Zod schemas (lengths, ranges, enums)
   on every action; prices and counts are range-capped.
-- One API key can now exist: the user's own Google Gemini key for
-  the vision scan, stored server-side only in `app_settings`
-  (migration 0013). No action ever returns it, settings report only
-  whether one is configured, and it never enters the client bundle.
-  `.env.example` documents the future server-side variables.
+- Server-side secrets live only in `app_settings` (migration
+  0013): the user's own Google Gemini key for the vision scan, and
+  (2026-12-02) the Google OAuth client ID / secret / redirect URI
+  behind Google sign-in. No action ever returns a secret — settings
+  report only whether one is configured (the OAuth client ID,
+  public by design, is the one value shown) — and none of it enters
+  the client bundle. `.env.example` documents the setup and the
+  future server-side variables.
 - Uploaded wardrobe photos (2026-11-28, migration 0010): the photo a
   user uploads in Add Clothing is now saved with the item. The client
   downscales it in the browser (longest edge 1200px, re-encoded JPEG)
@@ -296,6 +303,54 @@ per-feature data plan and the sandbox verification of this wave.
   email's resets for 15 minutes) in their own `reset_attempts`
   table, and every reset error is generic. Login rate limiting,
   PBKDF2 hashing and 30-day sessions are unchanged.
+- Google sign-in (2026-12-02, migration 0014): "Continue with
+  Google" on the login screen runs the standard OAuth 2.0
+  authorization-code flow, server-side. `startGoogleAuth` mints a
+  random state + nonce — only the state's SHA-256 hash is stored
+  (`google_oauth_states`, 10-minute TTL, single-use) — and returns
+  Google's authorization URL; the browser goes to Google and Google
+  returns to the configured redirect URI, which is the app page
+  itself (on the public standalone site, its home address, e.g.
+  https://vesh.in/ — it must be registered word-for-word as an
+  Authorized redirect URI in Google Cloud Console). The client
+  picks `?code=…&state=…` off the address on load and hands both to
+  `googleSignIn`, which consumes the state, exchanges the code at
+  Google's token endpoint with the server-side client secret, and
+  verifies the returned ID token WITH Google: the tokeninfo
+  endpoint validates the signature and expiry, and the server then
+  checks the audience (this app's client ID), the issuer
+  (accounts.google.com), that the email is Google-verified, and the
+  nonce. The email/name come only from that verified token — never
+  from the client. On a verified email: an existing account signs
+  in as-is (a password account gains `profiles.google_sub` as its
+  Google link and keeps password login; a later Google sign-in with
+  a different Google subject for that email is refused), a new
+  email creates a Google account (`auth_provider = "google"`, no
+  password) seeded by the same `seedNewAccount` register uses, and
+  either way a normal 30-day server session is issued. The demo
+  account can never be claimed or linked via Google. Security
+  carries over: failed callbacks count toward a shared rate-limit
+  bucket in `login_attempts` (5 in 15 minutes locks Google sign-in
+  for 15 minutes), a verified email's own login lockout is honoured
+  (Google can't bypass it), every callback error is one generic
+  message, and logout revokes the session as usual. Two takeover
+  holes the new account type would have opened are closed: password
+  login's pre-auth claim branch refuses Google accounts (they have
+  no hash to claim), and password reset won't set a password on a
+  Google-only account; Google accounts confirm account deletion by
+  typing their email instead of a password. Credentials are managed
+  in Profile → Google Sign-In Settings (`getGoogleSettings` /
+  `saveGoogleSettings` / `removeGoogleSettings`); until they're
+  saved, the login button shows "Google sign-in isn't set up yet".
+  Honest status: the flow, state/nonce handling, the live code
+  exchange and every refusal path are built and sandbox-verified,
+  but NO real Google sign-in has run yet — no Google Cloud OAuth
+  client exists. The first real sign-in needs a free Google Cloud
+  OAuth client (Web application) whose client ID + secret are saved
+  in the app and whose Authorized redirect URI is the app's page
+  address; the positive verified-token path (create / link /
+  session on a real Google identity) is implemented but explicitly
+  unverified until then.
 
 ## Performance (§30)
 
