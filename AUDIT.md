@@ -18,17 +18,22 @@ React client — 14 views in one App.tsx shell; WearWiseProvider
 Services (wardrobe / ai / shopping / weather / storage — the only
    localStorage gateway) → typed action client (api.ts)
  ↓
-Server actions (54, all Zod-validated; user-scoped ones require a
+Server actions (60, all Zod-validated; user-scoped ones require a
    live server session since the 2026-11-16 auth pass — see issue 1)
    Intelligence helpers: outfitFactors, computePreferenceWeights,
    confidenceFor, roiForItem, computeGaps
  ↓
 SQLite via Drizzle — profiles · wardrobe_items · saved_outfits ·
    buy_analyses · feedback · wear_logs · item_challenges ·
-   tomorrow_plans (user_id indexed as of migration 0007)
+   tomorrow_plans · loans · no_buy_challenges · resisted_purchases ·
+   runway_plans · sessions · login_attempts · password_resets ·
+   reset_attempts · app_settings (user_id indexed as of migration
+   0007; auth/reset/settings tables added 0008/0009/0013)
  ↓
 External: Meta Catalog (build-time snapshot for the real branded
-   seed/catalogue — no live external calls at runtime)
+   seed/catalogue) · Open-Meteo live weather (runtime, cached
+   30 min) · Google Gemini vision (runtime, only when the user has
+   saved a key) · Gmail via the user's agent (password-reset codes)
 ```
 
 ## WearWise Technical Health
@@ -55,10 +60,10 @@ Startup Readiness:       6/10
 | Buy/Skip, Duplicate Detector, What-If, Gap Analysis, ROI, Health, Insights, Dead Stock, Colour Season, Repeat Radar, 7 Ways | ALGORITHMIC INTELLIGENCE |
 | Smart Shopping | ALGORITHMIC INTELLIGENCE over a real catalogue snapshot |
 | Ask WearWise | ALGORITHMIC INTELLIGENCE (intent router over the real engines) |
-| Clothing scan | MOCK AI — starting guess, editable, no confidence shown (labelled). Since 2026-11-30 the colour (and pattern, where supported) is MEASURED from the photo's actual pixels in the browser (dominant-colour statistics, centre-weighted) — real pixel measurement, not vision AI; category/material/style still come from the filename/sample fallback |
+| Clothing scan | REAL VISION when a Gemini key is configured (2026-12-02) — Gemini reads the photo's category/colour/pattern/material/style/season, result labelled "Detected by Gemini vision", still fully editable. Without a key: MOCK AI starting guess as before, except the colour (and pattern, where supported) is MEASURED from the photo's actual pixels in the browser (dominant-colour statistics, centre-weighted) — real pixel measurement, not vision AI; the rest still comes from the filename/sample fallback. No key exists yet, so the live vision call is wired + the key check verified against Google, but the first real detection is unverified |
 | Snap & Style | MOCK AI — scores anchored on owned items (labelled) |
-| Weather reading | MOCK AI — fixed demo reading behind `weatherService` (labelled) |
-| Real vision / LLM / embeddings | INCOMPLETE by design — provider seams exist (`ai/providers.ts`), Tier 4 |
+| Weather reading | LIVE DATA (2026-12-02) — real Open-Meteo current conditions + 8-day forecast for Pune, cached 30 min server-side, labelled "Live weather — Open-Meteo" with its fetch time; the old demo reading survives only as a labelled fallback when the live call fails |
+| Real LLM / embeddings | INCOMPLETE by design — provider seams exist (`ai/providers.ts`), Tier 4. Vision is no longer in this row: it landed key-gated via Gemini (above) |
 
 No feature claims REAL AI. Nothing in the UI presents a mock as real.
 
@@ -69,13 +74,14 @@ Engine, Feedback loop, Style DNA, Analytics, Gaps, Buy/Skip,
 Duplicates, What-If, Smart Shop, Packing, Repeat Radar, 7 Ways,
 Dead Stock, Tomorrow Plan, Colour Season, Intelligence hub,
 Export/Delete/Reset.
-PARTIAL: Scan (mock guess — by design), Snap & Style (mock),
-Weather (demo reading), Onboarding (checklist in Intelligence hub,
-not a first-run wizard).
-MOCK (labelled): scan, Snap & Style scoring, weather.
-BROKEN: none found. MISSING: delete *account* (data deletion
-exists; the profile row is kept), clear-AI-memory — **added in this
+PARTIAL: Scan (real vision only once a Gemini key is saved — none
+is yet), Snap & Style (mock), Onboarding (checklist in Intelligence
+hub, not a first-run wizard).
+MOCK (labelled): Snap & Style, scan-without-a-key, weather fallback.
+BROKEN: none found. MISSING: clear-AI-memory — **added in this
 audit pass**. Production auth — **added 2026-11-16** (issue 1).
+Password reset + true account deletion — **added 2026-12-02**
+(issue 12).
 
 ## Critical issues
 
@@ -98,8 +104,8 @@ audit pass**. Production auth — **added 2026-11-16** (issue 1).
    wrong-password and duplicate-email rejection, no-token rejection,
    and cross-account token rejection (demo token vs another user's
    rows). Login rate limiting (issue 10) landed 2026-11-21;
-   remaining auth work: password reset (needs an email channel),
-   and true account deletion (issue 12).
+   password reset and true account deletion landed 2026-12-02
+   (issue 12) — the auth list is now closed.
 2. ~~`outfitCount` was partly invented~~ **FIXED in this pass.**
    `loadItems` added `min(14, wornCount/3)` to the real saved-outfit
    count and the result was displayed as "N outfit pairings" and fed
@@ -189,9 +195,30 @@ audit pass**. Production auth — **added 2026-11-16** (issue 1).
     build). No route-level lazy loading; phone first paint pays for
     every view. Split by view when the monolith split (issue 6)
     happens.
-12. **Delete account ≠ delete data.** `deleteMyData` keeps the
-    profile row deliberately (so Reset Demo works); a true
-    account-deletion flow is still missing for production.
+12. ~~**Delete account ≠ delete data.**~~ **FIXED 2026-12-02.**
+    `deleteMyData` still keeps the profile row deliberately (so
+    Reset Demo works), and it is now joined by a true
+    `deleteAccount`: password-confirmed, it deletes the profile,
+    every session, all wardrobe rows + stored photo blobs, saved
+    outfits, analyses, feedback, wear logs, challenges, tomorrow
+    plans, loans, no-buy challenges, resisted purchases and runway
+    plans, plus the email-keyed attempt rows, and returns a
+    per-table deletion report. The demo account refuses (no
+    password). The same pass added password reset: 6-digit emailed
+    codes (SHA-256 hash only, 10-minute expiry, single-use) sent
+    via the user's Gmail through their agent, generic responses
+    that never reveal account existence, and reset attempts
+    throttled like login (5 in 15 minutes → 15-minute lock) in a
+    separate `reset_attempts` table. Verified in the sandbox:
+    deletion report + dead session + generic login failure after;
+    demo deletion refused; wrong reset codes refused generically
+    ×5 then locked; the original password untouched by failed
+    resets. NOT verified: the emailed-code happy path (the code
+    exists only inside the email the agent sends — delivery via
+    the spawned Gmail task was not observable from the sandbox)
+    and the live Gemini vision call (no API key exists yet; the
+    key-verification call was verified against Google with a
+    deliberately invalid key, which Google rejected).
 
 ## Low priority issues
 
@@ -213,14 +240,16 @@ changed actions were re-verified in this pass (see DATA-PLAN.md).
 
 ## Mock features
 
-Clothing scan (starting guess), Snap & Style scoring, weather
-reading — all labelled in the UI, all behind provider seams.
+Clothing scan (starting guess without a key; real Gemini vision
+with one), Snap & Style scoring, weather fallback reading — all
+labelled in the UI, all behind provider seams.
 
 ## Missing features
 
-Account deletion (issue 12), password reset (needs an email
-channel), real vision/LLM/weather/product APIs (Tier 4,
-deliberately deferred). Production auth landed 2026-11-16.
+Real LLM (Ask WearWise is still an intent router), embeddings,
+live product APIs (Tier 4, deliberately deferred). Account
+deletion and password reset landed 2026-12-02; production auth
+landed 2026-11-16; live weather landed 2026-12-02.
 
 ## Technical debt
 
@@ -231,12 +260,17 @@ seeding block (`login` and `resetDemoWardrobe` each inline the same
 
 ## Security risks
 
-Issue 1 (auth/IDOR) is fixed (2026-11-16) and login rate limiting
+Issue 1 (auth/IDOR) is fixed (2026-11-16), login rate limiting
 (issue 10) is fixed (2026-11-21 — see issue 10 for the design and
-what was verified). Passwords are
+what was verified), and password reset + true account deletion
+are fixed (2026-12-02 — see issue 12). Passwords are
 PBKDF2-hashed, session tokens are stored only as SHA-256 hashes,
-and logout revokes server-side. Otherwise: no secrets anywhere (no
-API keys exist), all inputs Zod-validated with length/range caps,
+and logout revokes server-side. Reset codes are stored only as
+SHA-256 hashes, expire in 10 minutes, are single-use, and their
+verification throttles like login. One secret can now exist: the
+user's own Gemini API key, stored server-side in `app_settings`,
+verified against Google before storage, never returned by any
+action and never in the client bundle. Otherwise: all inputs Zod-validated with length/range caps,
 no user HTML is rendered (React escaping + no `dangerouslySetInnerHTML`
 in the client). Uploaded wardrobe photos ARE stored since 2026-11-28
 (migration 0010): the client downscales them (1200px, JPEG) and the
@@ -244,11 +278,17 @@ server validates the actual bytes — magic-byte sniffing
 (JPEG/PNG/WebP/GIF) and a ~2 MB cap, never the claimed type — before
 storing them in blob storage under per-user keys; photo URLs are
 resolved only inside session-gated actions, blobs are deleted on
-replace/remove/item-delete/Delete-My-Data. Since 2026-11-30 the scan
+replace/remove/item-delete/Delete-My-Data/Delete-Account. Since 2026-11-30 the scan
 reads the image's pixels in the browser for the colour/pattern part
 of its starting guess (dominant-colour statistics — no image leaves
 the device for this, and it is not recognition); the guess stays
-labelled and fully editable. Ask WearWise
+labelled and fully editable. Since 2026-12-02, when the user has
+saved a Gemini key, the scan photo DOES leave the device — to
+Google's Gemini API, from the server action, under the user's own
+key — and the prompt is built server-side from a fixed template
+plus the image only (no user text enters it), so the injection
+surface stays minimal; the response is snapped to the app's
+taxonomy field-by-field before it can reach the form. Ask WearWise
 is an intent router, not an LLM, so prompt injection
 has no model to inject into yet — that changes the day the LLM seam
 is wired, and prompts must then be built server-side from validated
@@ -285,10 +325,12 @@ invented counts — issue 2 was exactly that failure, in miniature.
 
 ## AI cost audit (§19)
 
-Current AI cost is ₹0 — no external AI calls exist. The architecture
-already follows the cheap pattern: one (future) expensive analysis
-stored as structured attributes, all recommendations computed
-deterministically from rows. The only repeated-computation waste is
+Current AI cost is ₹0 to WearWise: weather is Open-Meteo (free,
+no key), and the one real model call — Gemini vision, when the
+user saves a key — runs on the user's own Gemini free tier, one
+call per scanned photo, with the structured result stored as the
+item's attributes. All recommendations remain deterministic from
+rows. The only repeated-computation waste is
 `loadItems` re-deriving pairings per action call (issue 9).
 
 ## Recommended fix order
@@ -298,10 +340,12 @@ deterministically from rows. The only repeated-computation waste is
 3. Server scoring weights → shared config (issue 8) + engine-drift
    guard (issue 7).
 4. ~~Login rate limiting (issue 10)~~ — **done 2026-11-21.**
-   Logging (issue 10 remainder), account deletion (issue 12).
+   ~~Account deletion (issue 12) + password reset~~ — **done
+   2026-12-02.** Logging (issue 10 remainder) still open.
 5. Bundle splitting (issue 11) with the monolith split.
-6. Tier 4 AI (vision → LLM → live weather/products), in that order,
-   each behind its existing seam.
+6. Tier 4 AI: ~~vision~~ **(done 2026-12-02, Gemini key-gated)** →
+   LLM → ~~live weather~~ **(done 2026-12-02, Open-Meteo)** →
+   live products, each behind its existing seam.
 
 ## Validation (§24 journeys, this pass)
 
@@ -337,8 +381,9 @@ resisted ₹5,995 logged → Smart Shop locked → end recorded; Rewear
 Impact score 62 / 330 rewears / 17 replacements avoided; demo login
 regression passed.
 
-Honest limits, unchanged from the pattern above: runway weather uses
-the labelled demo-weather seam, not live weather; impact and wash
+Honest limits, unchanged from the pattern above: runway weather then used
+the labelled demo-weather seam; live Open-Meteo weather replaced
+it on 2026-12-02; impact and wash
 savings are labelled estimates over exact wear counts, with the
 method disclosed in the UI; Time Machine starts with one month of
 demo history and grows with logged wears. Scores above are not

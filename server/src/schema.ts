@@ -48,6 +48,47 @@ export const loginAttempts = sqliteTable("login_attempts", {
   lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
 });
 
+/* Password reset (migration 0013): one live reset code per email.
+   Only the SHA-256 hash of the 6-digit code is stored — the plaintext
+   code exists only in the email the user's agent sends via Gmail and
+   in the request that redeems it. Codes expire after 10 minutes and
+   are deleted on use (single-use). `delivery` records how the send
+   was queued ("task-started" / "task-failed") for honest reporting;
+   the request action's response never reveals any of this. */
+export const passwordResets = sqliteTable("password_resets", {
+  email: text("email").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  delivery: text("delivery").notNull().default("queued"),
+});
+
+/* Reset-attempt throttling (migration 0013): same shape and rule as
+   login_attempts — 5 failed code entries within 15 minutes locks
+   reset attempts for that email for 15 minutes — but a separate
+   table, so a reset lock never blocks sign-in and vice versa. */
+export const resetAttempts = sqliteTable("reset_attempts", {
+  email: text("email").primaryKey(),
+  failedCount: integer("failed_count").notNull().default(0),
+  lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }).notNull(),
+  lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
+});
+
+/* Server-side app settings (migration 0013): key/value rows the
+   client never sees. Today: the Open-Meteo weather cache for Pune
+   ("weather:pune") and the user's Google Gemini API key for the
+   real vision scan ("gemini_api_key") — the key is stored only
+   here, is never returned by any action (settings actions report
+   only whether one is configured), and never enters the client
+   bundle. */
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const wardrobeItems = sqliteTable("wardrobe_items", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   userId: integer("user_id").notNull(),

@@ -21,8 +21,8 @@ plug in later. Rule: **never claim a feature is smarter than it is.**
 | Style Evolution | Deterministic derivation | Per-month dominant style from that month's stored feedback; empty months are never invented |
 | AI Evaluation | Deterministic derivation | Acceptance/love/dislike/save/wear rates from the feedback table; null rates until data exists |
 | Ask WearWise | Intent router (Mock AI / Future LLM Ready) | Routes to the real engines: outfit, purchase, gaps, packing, ROI, health, evolution, Repeat Radar… |
-| Weather Stylist | **Mock AI / demo reading** | Fixed demo weather behind the `weatherService` seam, labelled in UI |
-| Clothing scan | **Mock AI / Future Vision Ready** | Filename/sample-based starting guess, fully editable, no confidence % shown |
+| Weather Stylist | **Live data** | Real Open-Meteo weather for Pune (current + 8-day forecast) behind `weatherService`; demo reading only as a labelled fallback when live is unreachable |
+| Clothing scan | **Real vision when keyed / Mock AI otherwise** | With a Gemini API key saved in Profile, Gemini vision reads the photo (category/colour/pattern/material/style/season); without one, the honest filename/sample starting guess + browser pixel colour read, fully editable, no confidence % shown |
 | Snap & Style | **Mock AI / Future Vision Ready** | Score + suggestions anchored on owned items |
 | Pack Smart | Deterministic engine | Capsule from owned pieces; unowned essentials flagged |
 
@@ -34,9 +34,10 @@ AIProvider (client/src/ai/aiTypes.ts)
 │     (client/src/ai/providers.ts → createMockAIProvider)
 ├── LLMProvider — seam only: would call a server-side LLM action;
 │     keys never enter the client bundle
-└── VisionProvider — seam only: analyzeClothingImage(image) is the
-      integration point for classification / detection / CLIP
-      embeddings / background removal
+└── VisionProvider — LIVE server-side since 2026-12-02:
+      analyzeClothing sends the photo to Google Gemini vision when
+      the user has saved a Gemini API key (server-side only);
+      without a key the starting guess remains the behaviour
 ```
 
 The UI depends on the interface and on `aiService`, never on a

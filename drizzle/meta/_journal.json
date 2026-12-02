@@ -85,6 +85,13 @@
       "when": 1795881993079,
       "tag": "0012_rebase_wears_since_wash_spread",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796151199944,
+      "tag": "0013_add_password_resets_and_app_settings",
+      "breakpoints": true
     }
   ]
 }

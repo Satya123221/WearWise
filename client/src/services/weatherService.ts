@@ -1,6 +1,9 @@
-/* weatherService — the weather seam (brief §24). Today it returns the
-   server's demo weather card; a live weather API can replace the
-   implementation later without changing the stylist UI. */
+/* weatherService — the weather seam. The server action behind it now
+   serves Pune's LIVE weather from Open-Meteo (current conditions +
+   8-day forecast, cached 30 minutes server-side) and falls back to
+   the demo reading — labelled via `weather.source` — only when the
+   live call can't be made. The UI renders the source and fetch time
+   next to every reading, so live and demo are never confused. */
 
 import { api, type ApiResponse } from "../api";
 

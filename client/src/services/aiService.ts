@@ -308,6 +308,27 @@ export const aiService = {
     return api.deleteMyData({ userId });
   },
 
+  /** True account deletion (AUDIT issue 12): password-confirmed,
+      permanent — profile, sessions and every data table. Returns the
+      server's per-table deletion report. */
+  async deleteAccount(userId: number, password: string) {
+    return api.deleteAccount({ userId, password });
+  },
+
+  /** AI Scan settings: whether a Gemini key is configured (the key
+      itself is server-side only and never comes back). */
+  async getVisionSettings(userId: number) {
+    return api.getVisionSettings({ userId });
+  },
+
+  async saveVisionKey(userId: number, apiKey: string) {
+    return api.saveVisionKey({ userId, apiKey });
+  },
+
+  async removeVisionKey(userId: number) {
+    return api.removeVisionKey({ userId });
+  },
+
   /** Demo Mode (§20): restore the original demo wardrobe + history. */
   async resetDemoWardrobe(userId: number) {
     return api.resetDemoWardrobe({ userId });

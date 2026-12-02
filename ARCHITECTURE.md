@@ -113,7 +113,9 @@ Wardrobe rows → Style DNA + Preference weights + AI Memory
   like the color, Perfect…) stored via `recordDetailedFeedback`.
 - **Buy/Skip**: verdicts now show Wardrobe ROI + AI Confidence next
   to the existing breakdown.
-- **Profile**: Export / Reset Demo / Delete My Data controls.
+- **Profile**: Export / Reset Demo / Delete My Data controls, plus
+  (2026-12-02) true Delete My Account (password-confirmed) and the
+  AI Scan Settings section for the Gemini vision key.
 - **Ask WearWise**: routes ROI, health, evolution, confidence and
   memory questions to the Intelligence hub; buy questions still route
   to the full purchase pipeline (analysis + duplicates + gaps + ROI).
@@ -139,8 +141,9 @@ no UI redesign, no new state silo:
 - **Event Runway Planner**: new `runway_plans` table (migration
   0011); Placement Week, College Fest, Wedding Week or Trip, 3–7
   days, with zero repeated outfits (`allUnique` computed from the
-  actual pairs). Weather per day uses the same deterministic
-  demo-weather seam, labelled demo in the UI. Saved plans re-resolve
+  actual pairs). Weather per day used the deterministic demo-weather
+  seam until 2026-12-02, when the live Open-Meteo bundle replaced
+  it (each day now records its weather source). Saved plans re-resolve
   against the live wardrobe at read.
 - **Style Time Machine**: derived from real `wear_logs` + feedback,
   bucketed by month — no new table, nothing backfilled. The demo
@@ -175,11 +178,15 @@ per-feature data plan and the sandbox verification of this wave.
   password login; the one-tap demo account stays passwordless,
   is recognised by email + provider, and can never be claimed.
   Login rate limiting landed 2026-11-21 (migration 0009 — see
-  AUDIT.md issue 10). Remaining: password reset (needs an email
-  channel), true account deletion — see AUDIT.md.
+  AUDIT.md issue 10). Password reset and true account deletion
+  landed 2026-12-02 (migration 0013 — see the auth-completion
+  bullet below), closing the last open auth items in AUDIT.md.
 - All inputs are validated with Zod schemas (lengths, ranges, enums)
   on every action; prices and counts are range-capped.
-- No API keys exist today and none are in the client bundle;
+- One API key can now exist: the user's own Google Gemini key for
+  the vision scan, stored server-side only in `app_settings`
+  (migration 0013). No action ever returns it, settings report only
+  whether one is configured, and it never enters the client bundle.
   `.env.example` documents the future server-side variables.
 - Uploaded wardrobe photos (2026-11-28, migration 0010): the photo a
   user uploads in Add Clothing is now saved with the item. The client
@@ -234,6 +241,61 @@ per-feature data plan and the sandbox verification of this wave.
   permanently removes all wardrobe-related rows and the stored
   photos with them (account kept so the user can re-seed or start
   fresh).
+- Live weather (2026-12-02): the fixed 24°C demo card is replaced by
+  real weather from Open-Meteo (free, no key) for Pune
+  (18.52, 73.86). `getWeatherBundle` in the actions fetches current
+  conditions + an 8-day daily forecast (Asia/Kolkata), caches the
+  bundle server-side in `app_settings` for 30 minutes, and every
+  consumer reads the same bundle: `getWeatherOutfit` (Weather
+  Stylist + the dashboard forecast strip), `getTomorrowPlan` /
+  `setTomorrowPlan` (Tomorrow, Laid Out) and `generateRunwayPlan`
+  (each runway day records its weather source). The outfit engine's
+  weather band (Cold/Cool/Warm/Hot/Rainy) is derived from the real
+  temperature and rain probability, so picks genuinely change with
+  the sky. Every surface labels the reading: "Live weather —
+  Open-Meteo · fetched <time>" when live. When the fetch fails and
+  no usable cache exists, the bundle falls back to the old demo
+  readings and `source: "demo"` renders as a demo label everywhere —
+  the fallback is never presented as live; a stale-but-real cached
+  reading keeps `source: "live"` with its true fetch time.
+- Real AI scan (2026-12-02): `analyzeClothing` now accepts the
+  uploaded photo. When a Gemini API key is configured, the photo
+  goes to Google Gemini vision (`gemini-2.5-flash`,
+  `generateContent`) and the result is its real reading — category,
+  colour, pattern, material, style, fit, season, formality and a
+  typical ₹ price — with every field snapped to the app's own
+  taxonomy so it lands cleanly in the editable review form
+  (`source: "vision"`). Without a key, or when the call fails, the
+  previous behaviour is untouched (pixel-measured colour in the
+  browser + filename/sample guess, `source: "guess"`), and the form
+  is labelled from the source — "Detected by Gemini vision" vs
+  "Starting guess" — with no fake confidence either way. The key is
+  managed in Profile → AI Scan Settings (`getVisionSettings` /
+  `saveVisionKey` / `removeVisionKey`): it is verified against
+  Google before being stored, lives only in `app_settings`, and is
+  never returned to the client. Until a key is saved, no vision call
+  can run — the integration is wired and the fallback verified, the
+  first real detection awaits a key.
+- Auth completion (2026-12-02, migration 0013): (a) `deleteAccount`
+  — true account deletion. After password confirmation it deletes
+  the profile, every session, and all user data (wardrobe + stored
+  photo blobs, saved outfits, analyses, feedback, wear logs,
+  challenges, tomorrow plans, loans, no-buy challenges, resisted
+  purchases, runway plans) plus the email-keyed login/reset attempt
+  rows, and returns a per-table report of exactly what was deleted.
+  The shared demo account refuses deletion (it has no password).
+  (b) Password reset — `requestPasswordReset` mints a 6-digit code
+  (only its SHA-256 hash is stored in `password_resets`; 10-minute
+  expiry, single-use) and queues the email through the user's own
+  agent via the connected Gmail account (`users.messages.send`);
+  the response is the same generic success for real, unknown and
+  demo emails. `resetPassword` redeems the code: sets the new
+  PBKDF2 hash, deletes the code, clears the login + reset counters
+  and ends every session for the account. Verification attempts
+  throttle exactly like login (5 failures in 15 minutes locks that
+  email's resets for 15 minutes) in their own `reset_attempts`
+  table, and every reset error is generic. Login rate limiting,
+  PBKDF2 hashing and 30-day sessions are unchanged.
 
 ## Performance (§30)
 

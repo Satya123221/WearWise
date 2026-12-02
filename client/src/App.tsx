@@ -588,16 +588,29 @@ function SectionHead({ kicker, title, sub }: { kicker: string; title: ReactNode;
 /* ------------------------------------------------------------------ */
 
 type AuthSubmit = { mode: "login" | "register"; name: string; email: string; password: string };
+type ResetSubmit = { email: string; code: string; newPassword: string };
 
-function AuthModal({ open, onClose, onLogin, onDemo, busy, error }: {
+function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage }: {
   open: boolean; onClose: () => void;
   onLogin: (a: AuthSubmit) => void; onDemo: () => void; busy: boolean; error: string | null;
+  onForgot: (email: string) => void; onReset: (a: ResetSubmit) => void;
+  resetBusy: boolean; resetError: string | null; resetStage: "none" | "sent" | "done";
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
+  const [view, setView] = useState<"auth" | "forgot" | "reset">("auth");
   const [name, setName] = useState("Satyajeet");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  /* The reset stage lives with the mutations in the shell: a sent
+     code advances the modal to the code form; a finished reset
+     returns it to Log In with the success notice. */
+  useEffect(() => {
+    if (resetStage === "sent") setView("reset");
+    if (resetStage === "done") { setView("auth"); setMode("login"); setCode(""); setNewPassword(""); }
+  }, [resetStage]);
   if (!open) return null;
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -605,62 +618,139 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error }: {
     setFormError(null);
     onLogin({ mode, name: name.trim() || "Friend", email: email.trim(), password });
   };
+  const submitForgot = (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) { setFormError("Enter your account email first."); return; }
+    setFormError(null);
+    onForgot(email.trim());
+  };
+  const submitReset = (e: FormEvent) => {
+    e.preventDefault();
+    if (!code.trim()) { setFormError("Enter the 6-digit code from your email."); return; }
+    if (newPassword.length < 8) { setFormError("Choose a new password of at least 8 characters."); return; }
+    setFormError(null);
+    onReset({ email: email.trim(), code: code.trim(), newPassword });
+  };
   const tabCls = "btn-lift flex-1 rounded-full py-2 text-sm font-bold";
   const tabStyle = (active: boolean) => active
     ? { background: "var(--accent)", color: "var(--accent-ink)" }
     : { color: "var(--dim)" };
+  const inputCls = "w-full rounded-xl border px-4 py-2.5 text-sm";
+  const inputStyle = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
+  const labelCls = "mb-1.5 block text-xs font-bold tracking-wide uppercase";
   return (
     <div className="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Log in to WearWise">
       <button type="button" aria-label="Close login" className="absolute inset-0 h-full w-full cursor-default" style={{ background: "rgba(4,4,6,.72)", backdropFilter: "blur(6px)" }} onClick={onClose} />
       <div className="anim-pop relative w-full max-w-md rounded-t-3xl sm:rounded-3xl border p-7" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
-        <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Welcome to WearWise</p>
-        <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Your wardrobe is waiting.</h2>
-        <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
-          {mode === "register"
-            ? "Create your account with a password. New accounts start with a wardrobe of real branded pieces — Nike, Levi’s, H&M, Allen Solly, Manyavar and more, at real prices — then make it yours."
-            : "Log in with your email and password. Signed in before passwords existed? Your first password login sets a password for your existing account and signs you in."}
-        </p>
-        <div className="mt-5 flex gap-1 rounded-full border p-1" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }} role="tablist" aria-label="Log in or create account">
-          <button type="button" role="tab" aria-selected={mode === "login"} onClick={() => setMode("login")} className={tabCls} style={tabStyle(mode === "login")}>Log In</button>
-          <button type="button" role="tab" aria-selected={mode === "register"} onClick={() => setMode("register")} className={tabCls} style={tabStyle(mode === "register")}>Create Account</button>
-        </div>
-        <form className="mt-5 grid gap-4" onSubmit={submit}>
-          {mode === "register" ? (
-            <div>
-              <label htmlFor="auth-name" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Your name</label>
-              <input id="auth-name" {...FIELDS.register.name} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name"
-                className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
-            </div>
-          ) : null}
-          <div>
-            <label htmlFor="auth-email" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Email</label>
-            <input id="auth-email" {...FIELDS.login.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com"
-              className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
-          </div>
-          <div>
-            <label htmlFor="auth-password" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Password</label>
-            {mode === "register" ? (
-              <input id="auth-password" {...FIELDS.register.password} type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-                autoComplete="new-password" placeholder="At least 8 characters"
-                className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+        {view === "forgot" || view === "reset" ? (
+          <>
+            <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Password reset</p>
+            <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>{view === "forgot" ? "Forgot your password?" : "Check your email."}</h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+              {view === "forgot"
+                ? "Enter your account email and we'll email you a 6-digit reset code. It expires in 10 minutes and works once. The demo account has no password, so it can't be reset."
+                : `If an account exists for ${email.trim() || "that email"}, a code is on its way there now. Enter it below with your new password — resetting signs the account out everywhere.`}
+            </p>
+            {view === "forgot" ? (
+              <form className="mt-5 grid gap-4" onSubmit={submitForgot}>
+                <div>
+                  <label htmlFor="reset-email" className={labelCls} style={{ color: "var(--dim)" }}>Email</label>
+                  <input id="reset-email" {...FIELDS.requestPasswordReset.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                {(resetError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{resetError ?? formError}</p> : null}
+                <button type="submit" disabled={resetBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                  {resetBusy ? "Sending…" : "Email me a reset code"}
+                </button>
+              </form>
             ) : (
-              <input id="auth-password" {...FIELDS.login.password} type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password" placeholder="Your password"
-                className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+              <form className="mt-5 grid gap-4" onSubmit={submitReset}>
+                <div>
+                  <label htmlFor="reset-code" className={labelCls} style={{ color: "var(--dim)" }}>6-digit code</label>
+                  <input id="reset-code" {...FIELDS.resetPassword.code} inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} placeholder="123456"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                <div>
+                  <label htmlFor="reset-new-password" className={labelCls} style={{ color: "var(--dim)" }}>New password</label>
+                  <input id="reset-new-password" {...FIELDS.resetPassword.newPassword} type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)}
+                    autoComplete="new-password" placeholder="At least 8 characters"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                {(resetError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{resetError ?? formError}</p> : null}
+                <button type="submit" disabled={resetBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                  {resetBusy ? "Setting your password…" : "Set new password"}
+                </button>
+                <button type="button" disabled={resetBusy} onClick={() => { setFormError(null); setView("forgot"); }}
+                  className="btn-lift rounded-full border py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
+                  Request a new code
+                </button>
+              </form>
             )}
-          </div>
-          {(error ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{error ?? formError}</p> : null}
-          <button type="submit" disabled={busy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
-            {busy ? "Signing you in…" : mode === "register" ? "Create Account" : "Log In"}
-          </button>
-          <button type="button" disabled={busy} onClick={onDemo}
-            className="btn-lift rounded-full border py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
-            Continue with the demo account
-          </button>
-        </form>
-        <p className="mt-4 text-center text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
-          Passwords are hashed on the server (PBKDF2) and never stored in plain text; every request is checked against your server session. The one-tap demo account is shared and has no password.
-        </p>
+            <button type="button" onClick={() => { setFormError(null); setView("auth"); }} className="btn-lift mt-4 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>← Back to log in</button>
+          </>
+        ) : (
+          <>
+            <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Welcome to WearWise</p>
+            <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Your wardrobe is waiting.</h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+              {mode === "register"
+                ? "Create your account with a password. New accounts start with a wardrobe of real branded pieces — Nike, Levi’s, H&M, Allen Solly, Manyavar and more, at real prices — then make it yours."
+                : "Log in with your email and password. Signed in before passwords existed? Your first password login sets a password for your existing account and signs you in."}
+            </p>
+            {resetStage === "done" ? (
+              <p className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--sage)", color: "var(--sage)", background: "var(--surface-2)" }} role="status">
+                Password updated — log in with your new password.
+              </p>
+            ) : null}
+            <div className="mt-5 flex gap-1 rounded-full border p-1" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }} role="tablist" aria-label="Log in or create account">
+              <button type="button" role="tab" aria-selected={mode === "login"} onClick={() => setMode("login")} className={tabCls} style={tabStyle(mode === "login")}>Log In</button>
+              <button type="button" role="tab" aria-selected={mode === "register"} onClick={() => setMode("register")} className={tabCls} style={tabStyle(mode === "register")}>Create Account</button>
+            </div>
+            <form className="mt-5 grid gap-4" onSubmit={submit}>
+              {mode === "register" ? (
+                <div>
+                  <label htmlFor="auth-name" className={labelCls} style={{ color: "var(--dim)" }}>Your name</label>
+                  <input id="auth-name" {...FIELDS.register.name} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name"
+                    className={inputCls} style={inputStyle} />
+                </div>
+              ) : null}
+              <div>
+                <label htmlFor="auth-email" className={labelCls} style={{ color: "var(--dim)" }}>Email</label>
+                <input id="auth-email" {...FIELDS.login.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com"
+                  className={inputCls} style={inputStyle} />
+              </div>
+              <div>
+                <label htmlFor="auth-password" className={labelCls} style={{ color: "var(--dim)" }}>Password</label>
+                {mode === "register" ? (
+                  <input id="auth-password" {...FIELDS.register.password} type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="new-password" placeholder="At least 8 characters"
+                    className={inputCls} style={inputStyle} />
+                ) : (
+                  <input id="auth-password" {...FIELDS.login.password} type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password" placeholder="Your password"
+                    className={inputCls} style={inputStyle} />
+                )}
+              </div>
+              {(error ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{error ?? formError}</p> : null}
+              <button type="submit" disabled={busy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                {busy ? "Signing you in…" : mode === "register" ? "Create Account" : "Log In"}
+              </button>
+              {mode === "login" ? (
+                <button type="button" disabled={busy} onClick={() => { setFormError(null); setView("forgot"); }}
+                  className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                  Forgot password?
+                </button>
+              ) : null}
+              <button type="button" disabled={busy} onClick={onDemo}
+                className="btn-lift rounded-full border py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
+                Continue with the demo account
+              </button>
+            </form>
+            <p className="mt-4 text-center text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
+              Passwords are hashed on the server (PBKDF2) and never stored in plain text; every request is checked against your server session. The one-tap demo account is shared and has no password.
+            </p>
+          </>
+        )}
       </div>
     </div>
   );
@@ -674,6 +764,8 @@ function authErrorMessage(e: unknown): string {
   const phrases = [
     "Incorrect email or password", "Too many sign-in attempts", "already exists",
     "demo account", "at least 8 characters", "session has expired",
+    "doesn't match or has expired", "Too many reset attempts", "account not deleted",
+    "Google rejected that key", "Couldn't reach Google",
   ];
   for (const p of phrases) {
     const at = text.indexOf(p);
@@ -1366,6 +1458,11 @@ function Dashboard({ userId, name, go, toast }: { userId: number; name: string; 
                 <>
                   <p className="font-display mt-2 text-5xl font-medium" style={{ color: "var(--text)" }}>{weatherQ.data.weather.temp}°C</p>
                   <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>{weatherQ.data.weather.condition} · Feels like {weatherQ.data.weather.feelsLike}°C · Humidity {weatherQ.data.weather.humidity}% · Rain chance {weatherQ.data.weather.rainChance}%</p>
+                  <p className="mt-1.5 text-[11px] font-semibold" style={{ color: weatherQ.data.weather.source === "live" ? "var(--sage)" : "var(--faint)" }}>
+                    {weatherQ.data.weather.source === "live"
+                      ? `● Live weather — Open-Meteo · ${weatherQ.data.weather.location} · fetched ${new Date(weatherQ.data.weather.fetchedAt).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`
+                      : "Demo weather reading — live weather couldn't be reached, so this is the demo card, not a real reading."}
+                  </p>
                 </>
               ) : <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>Reading today's sky…</p>}
             </div>
@@ -1375,6 +1472,19 @@ function Dashboard({ userId, name, go, toast }: { userId: number; name: string; 
             <>
               <p className="font-display mt-4 text-lg italic leading-snug" style={{ color: "var(--text)" }}>“{weatherQ.data.weather.advice}”</p>
               <div className="mt-4"><OutfitStrip outfit={weatherQ.data.outfit} compact /></div>
+              <div className="mt-5 border-t pt-4" style={{ borderColor: "var(--border)" }} aria-label="Forecast ahead">
+                <p className="text-[10px] font-bold tracking-[0.18em] uppercase" style={{ color: "var(--faint)" }}>{weatherQ.data.weather.source === "live" ? "Forecast ahead — Open-Meteo" : "Forecast ahead — demo readings"}</p>
+                <div className="mt-2.5 grid grid-cols-4 gap-2 sm:grid-cols-8">
+                  {weatherQ.data.weather.forecast.map((d, i) => (
+                    <div key={d.date} className="rounded-xl border px-2 py-2 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                      <p className="text-[10px] font-bold" style={{ color: i === 0 ? "var(--accent)" : "var(--dim)" }}>{i === 0 ? "Today" : new Date(`${d.date}T00:00:00`).toLocaleDateString(undefined, { weekday: "short" })}</p>
+                      <p className="mt-0.5 text-xs font-bold" style={{ color: "var(--text)" }}>{d.tempMax}°<span style={{ color: "var(--faint)" }}> / {d.tempMin}°</span></p>
+                      <p className="mt-0.5 truncate text-[10px]" style={{ color: "var(--dim)" }}>{d.condition}</p>
+                      <p className="text-[10px]" style={{ color: d.rainChance >= 40 ? "var(--accent)" : "var(--faint)" }}>☂ {d.rainChance}%</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </>
           ) : null}
         </section>
@@ -1765,6 +1875,11 @@ type QueueEntry = {
   sampleIndex: number | null; // non-null for sample garments (no real photo)
   sourceImg: HTMLImageElement | null;
   detected: ScanDetected | null;
+  /* Which path produced `detected`: a real Gemini vision read of the
+     photo, or the filename/sample starting guess. Drives the review
+     form's labelling — a guess is never presented as a detection. */
+  scanSource: "vision" | "guess" | null;
+  providerNote: string | null;
   pixel: PixelGuess | null;
   photo: UploadedPhoto | null;
   previewUrl: string | null;
@@ -1899,6 +2014,9 @@ function PhotoEditor({ img, rotation, crop, onApply, onCancel }: {
 function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => void; toast: (m: string) => void }) {
   const qc = useQueryClient();
   const wardrobe = useItems(userId);
+  /* Whether real vision scan is on (a Gemini key is saved server-side)
+     — shown on the dropzone so the user knows which scan they'll get. */
+  const visionQ = useQuery({ queryKey: ["vision-settings", userId], queryFn: () => aiService.getVisionSettings(userId) });
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const keyRef = useRef(0);
@@ -1998,11 +2116,16 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
         const img = await loadImageFromFile(file);
         const { photo, previewUrl } = renderPhoto(img, 0, null);
         const pixel = analyzePixels(drawTransformed(img, 0, null, 96));
-        const res = await api.analyzeClothing({ userId, hint: file.name, sampleIndex: Math.floor(Math.random() * 6) });
-        const detected = mergePixelIntoDetected(res.detected, pixel);
+        /* The photo itself goes to the scan: with a Gemini key saved,
+           the server reads the garment with real vision; without one
+           the server returns the filename guess and the pixel read
+           still sharpens its colour, exactly as before. */
+        const res = await api.analyzeClothing({ userId, hint: file.name, sampleIndex: Math.floor(Math.random() * 6), photo });
+        const detected = res.source === "vision" ? res.detected : mergePixelIntoDetected(res.detected, pixel);
         newEntries.push({
           key: nextKey(), fileName: file.name, sampleIndex: null, sourceImg: img,
-          detected, pixel, photo, previewUrl, rotation: 0, crop: null,
+          detected, scanSource: res.source, providerNote: res.providerNote,
+          pixel, photo, previewUrl, rotation: 0, crop: null,
           form: formFromDetected(detected), colorTouched: false, patternTouched: false, status: "pending",
         });
       } catch (e) {
@@ -2025,7 +2148,8 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
     setBatchErrors([]);
     const e: QueueEntry = {
       key: nextKey(), fileName: SAMPLES[idx] ?? "Sample garment", sampleIndex: idx, sourceImg: null,
-      detected: null, pixel: null, photo: null, previewUrl: null, rotation: 0, crop: null,
+      detected: null, scanSource: null, providerNote: null,
+      pixel: null, photo: null, previewUrl: null, rotation: 0, crop: null,
       form: null, colorTouched: false, patternTouched: false, status: "pending",
     };
     setQueue([e]);
@@ -2042,7 +2166,7 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
       void (async () => {
         try {
           const res = await api.analyzeClothing({ userId, hint: target.fileName, sampleIndex: target.sampleIndex ?? 0 });
-          patchEntry(target.key, { detected: res.detected, form: formFromDetected(res.detected) });
+          patchEntry(target.key, { detected: res.detected, form: formFromDetected(res.detected), scanSource: res.source, providerNote: res.providerNote });
         } catch { /* the review still opens; the form stays at defaults via the fallback below */ }
         setPhase("review");
       })();
@@ -2060,10 +2184,15 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
     try {
       const { photo, previewUrl } = renderPhoto(target.sourceImg, rotation, crop);
       const pixel = analyzePixels(drawTransformed(target.sourceImg, rotation, crop, 96));
-      const detected = target.detected && pixel
+      /* A Gemini vision read already named the garment from the photo
+         itself — the cruder pixel read must not override it after a
+         crop. For guess entries the pixel read is the colour source,
+         so it re-merges as before. */
+      const visionRead = target.scanSource === "vision";
+      const detected = !visionRead && target.detected && pixel
         ? { ...target.detected, color: pixel.colorName, colorHex: pixel.colorHex, pattern: pixel.pattern ?? target.detected.pattern }
         : target.detected;
-      const form = target.form && pixel
+      const form = !visionRead && target.form && pixel
         ? {
             ...target.form,
             color: target.colorTouched ? target.form.color : pixel.colorName,
@@ -2072,7 +2201,7 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
         : target.form;
       patchEntry(target.key, { rotation, crop, photo, previewUrl, pixel, detected, form });
       setEditorOpen(false);
-      toast("Photo updated — colour re-read from the cropped photo");
+      toast(visionRead ? "Photo updated — your Gemini detection stays as it was" : "Photo updated — colour re-read from the cropped photo");
     } catch {
       setAddError("That crop couldn't be applied — try a different one.");
     }
@@ -2106,6 +2235,13 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
             <input ref={cameraRef} type="file" accept="image/*" capture="environment" className="hidden" aria-label="Take a photo of a garment"
               onChange={(e) => { void handleFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
           </div>
+          {visionQ.data ? (
+            <p className="mt-4 text-center text-xs font-semibold" style={{ color: visionQ.data.configured ? "var(--sage)" : "var(--faint)" }} role="status">
+              {visionQ.data.configured
+                ? "✦ Real AI scan is ON — Google Gemini vision reads each photo's category, colour, pattern, material, style and season. You still review every field before adding."
+                : "Real AI scan is off — scans are starting guesses (colour measured from pixels, the rest from the filename). Add a free Gemini API key under Profile → AI Scan Settings to have each photo truly read."}
+            </p>
+          ) : null}
           {batchErrors.length > 0 ? (
             <div className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--danger)", color: "var(--danger)", background: "var(--surface)" }} role="alert">
               {batchErrors.map((err) => <p key={err}>{err}</p>)}
@@ -2204,11 +2340,19 @@ function AddClothing({ userId, go, toast }: { userId: number; go: (v: View) => v
                 </ul>
               ) : (
                 <form className="anim-pop" onSubmit={(e) => { e.preventDefault(); void addEntry(entry); }} aria-label="Review and edit scan result">
-                  <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--sage)" }}>Starting guess — check &amp; fix before you add</p>
+                  <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--sage)" }}>{entry.scanSource === "vision" ? "Detected by Gemini vision — check & fix before you add" : "Starting guess — check & fix before you add"}</p>
                   <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Does this look right?</h2>
-                  <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>This is a starting guess, not a certain reading of your photo. Correct anything that’s wrong — what you save below is exactly what goes into your wardrobe and what the stylist will use.</p>
+                  <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>{entry.scanSource === "vision"
+                    ? "Google Gemini vision read this photo and filled in the garment below — a real reading of the image, not a certainty. Correct anything that's wrong — what you save below is exactly what goes into your wardrobe and what the stylist will use."
+                    : "This is a starting guess, not a certain reading of your photo. Correct anything that’s wrong — what you save below is exactly what goes into your wardrobe and what the stylist will use."}</p>
 
-                  {entry.pixel ? (
+                  {entry.scanSource === "vision" ? (
+                    <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--dim)" }}>
+                      <span className="font-bold" style={{ color: "var(--text)" }}>Read from this photo by Gemini vision:</span>{" "}
+                      category, colour, pattern, material, style, fit and season all come from the image itself.
+                      {entry.pixel ? <> Pixel cross-check: the frame's dominant colour measures {entry.pixel.colorName} ({Math.round(entry.pixel.share * 100)}% of the frame).</> : null}
+                    </p>
+                  ) : entry.pixel ? (
                     <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--dim)" }}>
                       <span className="font-bold" style={{ color: "var(--text)" }}>Read from this photo’s pixels:</span>{" "}
                       colour {entry.pixel.colorName} ({entry.pixel.lightness} tone, {Math.round(entry.pixel.share * 100)}% of the frame)
@@ -3858,7 +4002,11 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
           <div className="mt-5 flex flex-wrap items-center gap-2">
             <span className="rounded-full px-3.5 py-1.5 text-xs font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{tomorrowLabel}</span>
             <span className="rounded-full border px-3.5 py-1.5 text-xs font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>{tomorrow.weather.temp}°C · {tomorrow.weather.condition}</span>
-            <span className="text-[11px]" style={{ color: "var(--faint)" }}>Demo weather reading — a live weather service plugs into this same seam.</span>
+            <span className="text-[11px] font-semibold" style={{ color: tomorrow.weather.source === "live" ? "var(--sage)" : "var(--faint)" }}>
+              {tomorrow.weather.source === "live"
+                ? `● Live weather — Open-Meteo · fetched ${new Date(tomorrow.weather.fetchedAt).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`
+                : "Demo weather reading — live weather couldn't be reached."}
+            </span>
           </div>
         ) : null}
         <p className="mt-3 max-w-xl text-sm italic leading-relaxed" style={{ color: "var(--dim)" }}>{tomorrow?.weather.advice}</p>
@@ -4104,7 +4252,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
                     <p className="text-xs font-bold tracking-[0.1em] uppercase" style={{ color: "var(--accent)" }}>{d.label}</p>
                     <span className="text-xs font-bold" style={{ color: "var(--text)" }}>{d.outfit.matchScore}%</span>
                   </div>
-                  <p className="mt-1 text-[11px] font-semibold" style={{ color: "var(--faint)" }}>{new Date(`${d.date}T00:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })} · {d.weatherLabel} <span style={{ color: "var(--faint)" }}>(demo weather)</span></p>
+                  <p className="mt-1 text-[11px] font-semibold" style={{ color: "var(--faint)" }}>{new Date(`${d.date}T00:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })} · {d.weatherLabel} <span style={{ color: d.source === "live" ? "var(--sage)" : "var(--faint)" }}>{d.source === "live" ? "(live — Open-Meteo)" : "(demo weather)"}</span></p>
                   <div className="mt-3"><OutfitStrip outfit={d.outfit} compact /></div>
                   <p className="mt-2 text-[11px]" style={{ color: "var(--dim)" }}>{d.freshPieces > 0 ? `${d.freshPieces} piece${d.freshPieces === 1 ? "" : "s"} debut${d.freshPieces === 1 ? "s" : ""} this day` : "All pieces have starred earlier in the week — recombined, never repeated"}</p>
                 </article>
@@ -4757,7 +4905,61 @@ const FEEDBACK_KIND_LABEL: Record<string, string> = {
   worn: "👕 Wore an outfit", saved: "🔖 Saved an outfit",
 };
 
-function ProfileDataControls({ userId, toast }: { userId: number; toast: (m: string) => void }) {
+/* AI Scan settings: the Gemini API key for real vision detection.
+   The key is written to the server only — this component can save or
+   remove it and see whether one is configured, but the key itself is
+   never read back, so the input is write-only by design. */
+function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: string) => void }) {
+  const qc = useQueryClient();
+  const settings = useQuery({ queryKey: ["vision-settings", userId], queryFn: () => aiService.getVisionSettings(userId) });
+  const [keyInput, setKeyInput] = useState("");
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const save = useMutation({
+    mutationFn: async () => await aiService.saveVisionKey(userId, keyInput.trim()),
+    onSuccess: () => { setKeyInput(""); setKeyError(null); qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key saved — real AI scan is on ✦"); },
+    onError: (e) => setKeyError(authErrorMessage(e)),
+  });
+  const remove = useMutation({
+    mutationFn: async () => await aiService.removeVisionKey(userId),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key removed — scans are starting guesses again."); },
+    onError: (e) => setKeyError(authErrorMessage(e)),
+  });
+  const configured = settings.data?.configured ?? false;
+  return (
+    <div className="mt-4">
+      {settings.isPending ? <p className="text-sm" style={{ color: "var(--dim)" }}>Checking your scan settings…</p> : configured ? (
+        <>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--text)" }}>
+            <span className="font-bold" style={{ color: "var(--sage)" }}>● Real AI scan is ON.</span>{" "}
+            A Gemini API key is saved on the server, and uploaded photos are read by Google Gemini vision — category, colour, pattern, material, style, fit and season come from the photo itself. Every result still lands in the editable review form first.
+          </p>
+          <button type="button" disabled={remove.isPending} onClick={() => remove.mutate()} className="btn-lift mt-3 rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+            {remove.isPending ? "Removing…" : "Remove Gemini key"}
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+            Right now the upload scan is a starting guess — colour measured from the photo's pixels, the rest from the filename. Paste a free Google Gemini API key (from Google AI Studio) and the scan becomes a real vision read of each photo. The key is checked with Google, stored only on the server, never shown again, and never part of the app itself.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <label htmlFor="gemini-key" className="sr-only">Gemini API key</label>
+            <input id="gemini-key" {...FIELDS.saveVisionKey.apiKey} type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)}
+              placeholder="Paste your Gemini API key" autoComplete="off"
+              className="min-w-0 flex-1 rounded-xl border px-4 py-2.5 text-sm sm:min-w-64" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+            <button type="button" disabled={save.isPending} onClick={() => { if (!keyInput.trim()) { setKeyError("Paste your Gemini API key first — it's stored on the server, never in the app."); return; } setKeyError(null); save.mutate(); }}
+              className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+              {save.isPending ? "Checking with Google…" : "Save key"}
+            </button>
+          </div>
+        </>
+      )}
+      {keyError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{keyError}</p> : null}
+    </div>
+  );
+}
+
+function ProfileDataControls({ userId, toast, isDemo, onDeleted }: { userId: number; toast: (m: string) => void; isDemo: boolean; onDeleted: () => void }) {
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState(false);
   const resetDemo = useMutation({
@@ -4767,6 +4969,20 @@ function ProfileDataControls({ userId, toast }: { userId: number; toast: (m: str
   const deleteData = useMutation({
     mutationFn: () => aiService.deleteMyData(userId),
     onSuccess: (d) => { setConfirm(false); qc.invalidateQueries(); toast(`Deleted ${d.deletedItems} wardrobe items and all related data.`); },
+  });
+  /* True account deletion: password-confirmed, permanent, and the
+     server answers with a per-table report of what was removed. */
+  const [confirmAcct, setConfirmAcct] = useState(false);
+  const [acctPassword, setAcctPassword] = useState("");
+  const [acctError, setAcctError] = useState<string | null>(null);
+  const deleteAccount = useMutation({
+    mutationFn: async () => await aiService.deleteAccount(userId, acctPassword),
+    onSuccess: (d) => {
+      const r = d.report;
+      onDeleted();
+      toast(`Account deleted — ${r.wardrobeItems} wardrobe pieces, ${r.photos} photos, ${r.savedOutfits} saved outfits, ${r.wearLogs} wear logs and your profile were permanently removed.`);
+    },
+    onError: (e) => setAcctError(authErrorMessage(e)),
   });
   const downloadExport = async () => {
     const res = await aiService.exportMyData(userId);
@@ -4795,6 +5011,31 @@ function ProfileDataControls({ userId, toast }: { userId: number; toast: (m: str
           </div>
         </div>
       ) : null}
+      <div className="mt-5 border-t pt-4" style={{ borderColor: "var(--border)" }}>
+        {isDemo ? (
+          <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Account deletion isn't available on the shared demo account — it has no password and everyone signs into it. Create your own account if you'd like one you can delete.</p>
+        ) : !confirmAcct ? (
+          <button type="button" onClick={() => { setConfirmAcct(true); setAcctError(null); }} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--danger)", color: "var(--danger)" }}>Delete My Account…</button>
+        ) : null}
+        {confirmAcct && !isDemo ? (
+          <div className="anim-pop rounded-2xl border p-4" style={{ borderColor: "var(--danger)", background: "var(--surface-2)" }} role="alertdialog" aria-label="Confirm delete my account">
+            <p className="text-sm leading-relaxed" style={{ color: "var(--text)" }}>
+              <span className="font-bold">Delete your whole account — not just the data.</span> Your profile, every session, wardrobe and stored photos, saved outfits, analyses, feedback, wear logs, challenges, loans and runway plans are permanently removed, and this email can register again as a brand-new account. This cannot be undone.
+            </p>
+            <div className="mt-3">
+              <label htmlFor="delete-account-password" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Confirm with your password</label>
+              <input id="delete-account-password" {...FIELDS.deleteAccount.password} type="password" value={acctPassword} onChange={(e) => setAcctPassword(e.target.value)}
+                autoComplete="current-password" placeholder="Your password"
+                className="w-full max-w-sm rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
+            </div>
+            {acctError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{acctError}</p> : null}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" disabled={deleteAccount.isPending || !acctPassword} onClick={() => deleteAccount.mutate()} className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--danger)", color: "#fff" }}>{deleteAccount.isPending ? "Deleting your account…" : "Yes, delete my account permanently"}</button>
+              <button type="button" onClick={() => { setConfirmAcct(false); setAcctPassword(""); setAcctError(null); }} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Keep my account</button>
+            </div>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -4885,10 +5126,15 @@ function Profile({ userId, name, email, onLogout, toast }: { userId: number; nam
           )}
       </section>
 
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="AI Scan settings">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>AI Scan — Gemini Vision</h2>
+        <VisionKeySettings userId={userId} toast={toast} />
+      </section>
+
       <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Your data controls">
         <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Your Data — Export, Reset, Delete</h2>
-        <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Your wardrobe is private to your account. Export it any time, reset the demo to its initial state, or permanently delete everything wardrobe-related.</p>
-        <ProfileDataControls userId={userId} toast={toast} />
+        <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Your wardrobe is private to your account. Export it any time, reset the demo to its initial state, permanently delete everything wardrobe-related — or delete the account itself.</p>
+        <ProfileDataControls userId={userId} toast={toast} isDemo={email === "satyajeet@demo.wearwise"} onDeleted={onLogout} />
       </section>
 
       <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t pt-6" style={{ borderColor: "var(--border)" }}>
@@ -4961,6 +5207,21 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     mutationFn: async () => await api.demoLogin({}),
     onSuccess: handleAuthSuccess,
     onError: (e) => setAuthError(authErrorMessage(e)),
+  });
+  /* Password reset: request a code by email, then redeem it. The
+     stage drives the AuthModal's reset views; errors get their own
+     slot so they render inside the reset form, not the login form. */
+  const [resetStage, setResetStage] = useState<"none" | "sent" | "done">("none");
+  const [resetError, setResetError] = useState<string | null>(null);
+  const forgotMut = useMutation({
+    mutationFn: async (email: string) => await api.requestPasswordReset({ email }),
+    onSuccess: () => { setResetError(null); setResetStage("sent"); },
+    onError: (e) => setResetError(authErrorMessage(e)),
+  });
+  const resetMut = useMutation({
+    mutationFn: async (a: { email: string; code: string; newPassword: string }) => await api.resetPassword(a),
+    onSuccess: () => { setResetError(null); setResetStage("done"); },
+    onError: (e) => setResetError(authErrorMessage(e)),
   });
 
   const go = (v: View) => {
@@ -5130,8 +5391,10 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
       </nav>
 
       {user ? <AskWearWise userId={user.id} go={go} toast={toast} /> : null}
-      <AuthModal open={authOpen} onClose={() => setAuthOpen(false)} busy={loginMut.isPending || demoMut.isPending} error={authError}
-        onLogin={(a) => loginMut.mutate(a)} onDemo={() => demoMut.mutate()} />
+      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); }} busy={loginMut.isPending || demoMut.isPending} error={authError}
+        onLogin={(a) => loginMut.mutate(a)} onDemo={() => demoMut.mutate()}
+        onForgot={(email) => forgotMut.mutate(email)} onReset={(a) => resetMut.mutate(a)}
+        resetBusy={forgotMut.isPending || resetMut.isPending} resetError={resetError} resetStage={resetStage} />
       <Toast msg={toastMsg} />
     </div>
   );

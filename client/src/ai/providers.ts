@@ -48,9 +48,11 @@ export function createMockAIProvider(userId: number): AIProvider {
   };
 }
 
-/* Future providers (§27/§28) — integration points, intentionally not
-   wired: LLMProvider would route Ask WearWise's free text through a
-   server-side LLM action (keys never in the client); VisionProvider
-   would replace analyzeClothing's starting guess with real image
-   classification behind this same interface. */
-export const FUTURE_PROVIDERS = ["LLMProvider (server-side, keys protected)", "VisionProvider (classification + embeddings)"] as const;
+/* Future providers (§27/§28) — integration points. VisionProvider
+   has LANDED server-side: analyzeClothing sends the uploaded photo
+   to Google Gemini vision when the user has saved a Gemini API key
+   (Profile → AI Scan settings; the key never reaches the client),
+   and this provider's no-photo call keeps the honest starting-guess
+   path. LLMProvider remains a documented seam — Ask WearWise is
+   still the deterministic intent router, not an LLM. */
+export const FUTURE_PROVIDERS = ["LLMProvider (server-side, keys protected)", "VisionProvider (live via Gemini behind analyzeClothing, key-gated)"] as const;
