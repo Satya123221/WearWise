@@ -12,7 +12,15 @@ export const profiles = sqliteTable("profiles", {
      password login claims the account by setting it — and always
      null for the demo account. Plaintext passwords are never stored. */
   passwordHash: text("password_hash"),
-  authProvider: text("auth_provider").notNull().default("password"), // password | demo
+  authProvider: text("auth_provider").notNull().default("password"), // password | demo | google
+  /* Google sign-in (migration 0014): the Google account's subject id
+     ("sub" claim of the verified ID token) once Google is linked to
+     this account. Set when a Google-created account is made and when
+     a verified Google sign-in first links to an existing password
+     account; a later Google sign-in whose verified sub differs is
+     refused, so a recycled email at Google can't take the account
+     over. Null = Google not linked. */
+  googleSub: text("google_sub"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -46,6 +54,64 @@ export const loginAttempts = sqliteTable("login_attempts", {
   failedCount: integer("failed_count").notNull().default(0),
   lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }).notNull(),
   lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
+});
+
+/* Password reset (migration 0013): one live reset code per email.
+   Only the SHA-256 hash of the 6-digit code is stored — the plaintext
+   code exists only in the email the user's agent sends via Gmail and
+   in the request that redeems it. Codes expire after 10 minutes and
+   are deleted on use (single-use). `delivery` records how the send
+   was queued ("task-started" / "task-failed") for honest reporting;
+   the request action's response never reveals any of this. */
+export const passwordResets = sqliteTable("password_resets", {
+  email: text("email").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  delivery: text("delivery").notNull().default("queued"),
+});
+
+/* Reset-attempt throttling (migration 0013): same shape and rule as
+   login_attempts — 5 failed code entries within 15 minutes locks
+   reset attempts for that email for 15 minutes — but a separate
+   table, so a reset lock never blocks sign-in and vice versa. */
+export const resetAttempts = sqliteTable("reset_attempts", {
+  email: text("email").primaryKey(),
+  failedCount: integer("failed_count").notNull().default(0),
+  lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }).notNull(),
+  lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
+});
+
+/* Server-side app settings (migration 0013): key/value rows the
+   client never sees. Today: the Open-Meteo weather cache for Pune
+   ("weather:pune"), the user's Google Gemini API key for the real
+   vision scan ("gemini_api_key"), and the Google sign-in OAuth
+   credentials ("google_oauth_client_id" / "google_oauth_client_
+   secret" / "google_oauth_redirect_uri"). Secrets are stored only
+   here, are never returned by any action (settings actions report
+   only whether one is configured; the OAuth client ID — public by
+   design in OAuth — is the one value a settings action may show),
+   and never enter the client bundle. */
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/* Google sign-in, in-flight flows (migration 0014): one row per
+   "Continue with Google" attempt started by startGoogleAuth. Only
+   the SHA-256 hash of the random state value is stored (the raw
+   state travels in the Google redirect URL); the nonce is compared
+   against the verified ID token's nonce claim at the callback. Rows
+   are single-use — the callback deletes its row before exchanging
+   the code — and expire after 10 minutes. */
+export const googleOauthStates = sqliteTable("google_oauth_states", {
+  stateHash: text("state_hash").primaryKey(),
+  nonce: text("nonce").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 export const wardrobeItems = sqliteTable("wardrobe_items", {

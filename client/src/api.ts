@@ -108,7 +108,7 @@ const rawApi = createFetchActionClient<typeof Actions>();
 /* ------------------------------------------------------------------ */
 
 const TOKEN_KEY = "ww-session";
-const AUTH_ACTIONS = new Set(["login", "register", "demoLogin", "getSession"]);
+const AUTH_ACTIONS = new Set(["login", "register", "demoLogin", "getSession", "requestPasswordReset", "resetPassword", "getGoogleAuthStatus", "startGoogleAuth", "googleSignIn"]);
 
 let sessionToken: string | null = (() => {
   try { return window.localStorage.getItem(TOKEN_KEY); } catch { return null; }

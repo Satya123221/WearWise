@@ -68,14 +68,15 @@ const runwayPlanSchema = z.object({
   createdAt: z.string(),
   days: z.array(z.object({
     label: z.string(), date: z.string(), occasion: z.string(),
-    weatherLabel: z.string(), outfit: outfitSchema, freshPieces: z.number(),
+    weatherLabel: z.string(), source: z.string(), outfit: outfitSchema, freshPieces: z.number(),
   })),
   checklist: z.array(z.string()),
   allUnique: z.boolean(),
 });
 type RunwayDayStored = {
   label: string; date: string; occasion: string; weather: string;
-  weatherLabel: string; itemIds: number[]; freshPieces: number;
+  weatherLabel: string; source?: string;
+  itemIds: number[]; freshPieces: number;
 };
 
 /* ------------------------------------------------------------------ */
@@ -192,8 +193,10 @@ function parseOccasions(row: typeof schema.wardrobeItems.$inferSelect): string[]
 /* and stores them in blob storage under a per-user key. Only the key  */
 /* is kept on the wardrobe row, and photo URLs are resolved inside     */
 /* session-gated actions, so a photo is only ever visible to the       */
-/* account that uploaded it. The photo is stored as-is: the scan       */
-/* remains a labelled starting guess and never "reads" the image.      */
+/* account that uploaded it. The photo bytes are also what the scan    */
+/* sends to Gemini vision when a key is configured (see               */
+/* analyzeClothing); without a key the scan never reads the image      */
+/* beyond the browser's own pixel colour measurement.                  */
 /* ------------------------------------------------------------------ */
 
 const photoArg = z.object({
@@ -228,9 +231,11 @@ function randomHex(bytes: number): string {
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/* Validates and stores one uploaded photo; returns its blob key.
-   Throws a user-readable error for anything that isn't a real image. */
-async function storePhoto(ctx: Ctx, userId: number, photo: PhotoArg): Promise<string> {
+/* Validates an uploaded photo's bytes — base64 decode, size cap and
+   magic-byte sniffing (the claimed MIME type is never trusted) — and
+   returns the decoded bytes with their real type. Shared by
+   storePhoto (saving) and the Gemini vision scan (reading). */
+function decodePhotoBytes(photo: PhotoArg): { bytes: Uint8Array; sniffed: { contentType: string; ext: string } } {
   let bytes: Uint8Array;
   try {
     const bin = atob(photo.dataBase64.replace(/\s+/g, ""));
@@ -247,6 +252,13 @@ async function storePhoto(ctx: Ctx, userId: number, photo: PhotoArg): Promise<st
   if (!sniffed) {
     throw new Error("That file doesn't look like a photo — upload a JPEG, PNG or WebP image.");
   }
+  return { bytes, sniffed };
+}
+
+/* Validates and stores one uploaded photo; returns its blob key.
+   Throws a user-readable error for anything that isn't a real image. */
+async function storePhoto(ctx: Ctx, userId: number, photo: PhotoArg): Promise<string> {
+  const { bytes, sniffed } = decodePhotoBytes(photo);
   const key = `wardrobe-photos/u${userId}/${randomHex(12)}.${sniffed.ext}`;
   await ctx.blobs.put(key, bytes, { contentType: sniffed.contentType });
   return key;
@@ -619,9 +631,12 @@ function outfitsRepeat(a: number[], b: number[], byId: Map<number, ItemOut>): bo
 
 const sameAudience = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase() && a.trim().length > 0;
 
-/* Tomorrow's demo weather — deterministic by date so tonight's plan and
-   tomorrow morning's view agree. Same demo seam as getWeatherOutfit:
-   a live weather API replaces this table without changing the contract. */
+/* The demo-weather table — deterministic by date so tonight's plan
+   and tomorrow morning's view agree. Since the live-weather pass this
+   is the FALLBACK behind getWeatherBundle: Open-Meteo serves the real
+   forecast when reachable, and this table (via weatherForOffset /
+   demoWeatherBundle) provides the honestly-labelled demo readings
+   when it isn't. */
 const TOMORROW_WEATHER = [
   { temp: 27, condition: "Warm & sunny", engine: "Warm", advice: "Warm tomorrow — breathable fabrics, no heavy layer needed." },
   { temp: 24, condition: "Mild, light breeze", engine: "Cool", advice: "Mild tomorrow with a breeze — a light layer over your base will carry the day." },
@@ -630,13 +645,313 @@ const TOMORROW_WEATHER = [
   { temp: 26, condition: "Clear & pleasant", engine: "Warm", advice: "Clear and pleasant tomorrow — almost anything in your wardrobe works; pick for the occasion." },
 ] as const;
 
-function tomorrowWeather() {
-  const t = new Date(now() + DAY);
-  const dayNum = Math.floor(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()) / DAY);
-  return TOMORROW_WEATHER[Math.abs(dayNum) % TOMORROW_WEATHER.length]!;
-}
 function tomorrowDateStr(): string {
   return new Date(now() + DAY).toISOString().slice(0, 10);
+}
+
+/* ------------------------------------------------------------------ */
+/* Server-side app settings (migration 0013) — key/value rows the      */
+/* client never sees: the weather cache and the Gemini API key.        */
+/* ------------------------------------------------------------------ */
+
+async function getSetting(db: Db, key: string): Promise<string | null> {
+  const rows = await db.select().from(schema.appSettings)
+    .where(eq(schema.appSettings.key, key)).limit(1);
+  return rows[0]?.value ?? null;
+}
+
+async function setSetting(db: Db, key: string, value: string): Promise<void> {
+  await db.insert(schema.appSettings).values({ key, value, updatedAt: new Date() })
+    .onConflictDoUpdate({ target: schema.appSettings.key, set: { value, updatedAt: new Date() } });
+}
+
+/* ------------------------------------------------------------------ */
+/* Live weather — Open-Meteo, Pune                                     */
+/*                                                                     */
+/* Replaces the fixed 24°C demo card. Open-Meteo is free, needs no     */
+/* API key and is CORS-enabled; the server fetches it (current         */
+/* conditions + an 8-day daily forecast for Pune, Asia/Kolkata) and    */
+/* caches the bundle in app_settings for 30 minutes. Every consumer    */
+/* (Weather Stylist, Tomorrow Laid Out, Event Runway Planner) reads    */
+/* the same bundle, so the whole app agrees about the sky. When the    */
+/* fetch fails and no usable cache exists, the bundle falls back to    */
+/* the old demo readings and says so: source "demo" is rendered as a   */
+/* demo label everywhere, never as live. A stale-but-real cached       */
+/* reading keeps source "live" with its true fetchedAt — the UI shows  */
+/* when it was fetched, so an old reading never poses as fresh.        */
+/* ------------------------------------------------------------------ */
+
+const PUNE = { name: "Pune", lat: 18.52, lon: 73.86 };
+const WEATHER_CACHE_KEY = "weather:pune";
+const WEATHER_CACHE_TTL_MS = 30 * 60_000;
+const WEATHER_FETCH_TIMEOUT_MS = 6_000;
+
+type WeatherDay = {
+  date: string; temp: number; tempMin: number; tempMax: number;
+  feelsLike: number; humidity: number; rainChance: number;
+  condition: string; engine: string; advice: string;
+};
+type WeatherBundle = { source: "live" | "demo"; fetchedAt: string; days: WeatherDay[] };
+
+function engineForWeather(temp: number, rainChance: number): string {
+  if (rainChance >= 50) return "Rainy";
+  if (temp >= 30) return "Hot";
+  if (temp >= 24) return "Warm";
+  if (temp >= 19) return "Cool";
+  return "Cold";
+}
+
+function wmoCondition(code: number): string {
+  if (code === 0) return "Clear sky";
+  if (code === 1) return "Mostly clear";
+  if (code === 2) return "Partly cloudy";
+  if (code === 3) return "Overcast";
+  if (code === 45 || code === 48) return "Foggy";
+  if (code >= 51 && code <= 57) return "Drizzle";
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "Rain";
+  if (code >= 71 && code <= 77) return "Snow";
+  if (code >= 85 && code <= 86) return "Snow showers";
+  if (code >= 95) return "Thunderstorm";
+  return "Changing skies";
+}
+
+function adviceForWeather(engine: string, condition: string, temp: number, rainChance: number): string {
+  if (engine === "Rainy") return `Rain is likely (${rainChance}% chance) — skip suede and light canvas shoes, and pick pieces that dry fast.`;
+  if (engine === "Hot") return `${temp}°C and ${condition.toLowerCase()} — lightest fabrics you own, and keep the dark heavy pieces in the closet.`;
+  if (engine === "Cold") return `${temp}°C — properly cold for Pune. Layer up: your warmest outerwear earns its keep today.`;
+  if (engine === "Cool") return `${temp}°C and ${condition.toLowerCase()} — a light layer over your base will carry the day.`;
+  return `${temp}°C and ${condition.toLowerCase()} — breathable fabrics, no heavy layer needed.`;
+}
+
+function dateStrPlus(daysAhead: number): string {
+  return new Date(now() + daysAhead * DAY).toISOString().slice(0, 10);
+}
+
+/* The demo bundle: today's entry is the app's long-standing demo card
+   verbatim (24°C, warm & bright); the following days reuse the same
+   deterministic-by-date table Tomorrow/Runway always used. It is only
+   ever served — and labelled — as demo weather. */
+function demoWeatherBundle(): WeatherBundle {
+  const days: WeatherDay[] = [{
+    date: dateStrPlus(0), temp: 24, tempMin: 20, tempMax: 28, feelsLike: 26,
+    humidity: 61, rainChance: 20, condition: "Warm & bright", engine: "Warm", advice: "",
+  }];
+  for (let off = 1; off <= 7; off++) {
+    const { entry, date } = weatherForOffset(off);
+    days.push({
+      date, temp: entry.temp, tempMin: entry.temp - 4, tempMax: entry.temp + 3,
+      feelsLike: entry.temp + 2, humidity: 61,
+      rainChance: entry.engine === "Rainy" ? 60 : 15,
+      condition: entry.condition, engine: entry.engine, advice: entry.advice,
+    });
+  }
+  return { source: "demo", fetchedAt: new Date(now()).toISOString(), days };
+}
+
+type OpenMeteoResponse = {
+  current?: { temperature_2m?: number; relative_humidity_2m?: number; apparent_temperature?: number; weather_code?: number; precipitation_probability?: number };
+  daily?: { time?: string[]; weather_code?: number[]; temperature_2m_max?: number[]; temperature_2m_min?: number[]; precipitation_probability_max?: number[] };
+};
+
+async function fetchLiveWeatherBundle(): Promise<WeatherBundle | null> {
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${PUNE.lat}&longitude=${PUNE.lon}`
+    + "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,precipitation_probability"
+    + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+    + "&timezone=Asia%2FKolkata&forecast_days=8";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), WEATHER_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) return null;
+    const j = (await res.json()) as OpenMeteoResponse;
+    const cur = j.current;
+    const daily = j.daily;
+    if (!cur || !daily || !Array.isArray(daily.time) || daily.time.length === 0) return null;
+    const days: WeatherDay[] = daily.time.map((date, i) => {
+      const isToday = i === 0;
+      const tempMax = Math.round(daily.temperature_2m_max?.[i] ?? 0);
+      const tempMin = Math.round(daily.temperature_2m_min?.[i] ?? 0);
+      const rainChance = Math.round(daily.precipitation_probability_max?.[i] ?? (isToday ? cur.precipitation_probability ?? 0 : 0));
+      const condition = wmoCondition(daily.weather_code?.[i] ?? 0);
+      const temp = isToday ? Math.round(cur.temperature_2m ?? tempMax) : tempMax;
+      const engine = engineForWeather(temp, rainChance);
+      return {
+        date, temp, tempMin, tempMax,
+        feelsLike: isToday ? Math.round(cur.apparent_temperature ?? temp) : temp,
+        humidity: isToday ? Math.round(cur.relative_humidity_2m ?? 0) : 0,
+        rainChance, condition, engine,
+        advice: adviceForWeather(engine, condition, temp, rainChance),
+      };
+    });
+    return { source: "live", fetchedAt: new Date(now()).toISOString(), days };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* The one weather read every surface shares: fresh cache → live
+   fetch → stale cache (still honestly labelled with its fetch time)
+   → demo bundle. */
+async function getWeatherBundle(ctx: Ctx): Promise<WeatherBundle> {
+  const db = ctx.db<typeof schema>();
+  let cached: (WeatherBundle & { cachedAtMs?: number }) | null = null;
+  try {
+    const raw = await getSetting(db, WEATHER_CACHE_KEY);
+    if (raw) cached = JSON.parse(raw) as WeatherBundle & { cachedAtMs?: number };
+  } catch { cached = null; }
+  const cacheUsable = cached !== null && cached.source === "live" && cached.days.length > 0
+    && (cached.days[0]?.date ?? "") >= dateStrPlus(0); // a cache whose "today" is already past is no use
+  const usable = cacheUsable ? cached : null;
+  if (usable && typeof usable.cachedAtMs === "number" && now() - usable.cachedAtMs < WEATHER_CACHE_TTL_MS) {
+    return { source: "live", fetchedAt: usable.fetchedAt, days: usable.days };
+  }
+  const live = await fetchLiveWeatherBundle();
+  if (live) {
+    try {
+      await setSetting(db, WEATHER_CACHE_KEY, JSON.stringify({ ...live, cachedAtMs: now() }));
+    } catch { /* the cache is best-effort — the live reading still serves this call */ }
+    return live;
+  }
+  if (usable) return { source: "live", fetchedAt: usable.fetchedAt, days: usable.days };
+  return demoWeatherBundle();
+}
+
+/* ------------------------------------------------------------------ */
+/* Real AI scan — Google Gemini vision                                 */
+/*                                                                     */
+/* When a Gemini API key is configured (Profile → AI Scan settings;    */
+/* stored server-side in app_settings, never sent to the client),      */
+/* analyzeClothing sends the uploaded photo to Gemini and returns its  */
+/* reading of the garment: category, colour, pattern, material, style, */
+/* fit and season. Every field is snapped to the app's own taxonomy    */
+/* (the same option lists the review form offers) so the result lands  */
+/* in the editable form cleanly; anything unusable falls back per-     */
+/* field to the filename guess. Without a key — or when the call       */
+/* fails — analyzeClothing keeps its honest starting-guess behaviour   */
+/* and says which path produced the result via `source`.               */
+/* ------------------------------------------------------------------ */
+
+const GEMINI_KEY_SETTING = "gemini_api_key";
+const GEMINI_MODEL = "gemini-2.5-flash";
+
+const SCAN_CATEGORIES = ["Shirt", "T-Shirt", "Hoodie", "Overshirt", "Jacket", "Blazer", "Jeans", "Chinos", "Trousers", "Sneakers", "Running Shoes", "Shoes", "Loafers", "Kurta", "Kurta Set", "Nehru Jacket", "Sherwani", "Saree", "Lehenga", "Ethnic Set", "Jutti", "Mojari", "Accessory"];
+const SCAN_COLORS: Record<string, string> = {
+  Black: "#1b1b1e", White: "#f4f1ea", Navy: "#24365e", Blue: "#2c4460", Cream: "#e7dcc3",
+  Beige: "#cbb894", Olive: "#5c6644", Grey: "#8a8a8f", Charcoal: "#3a3a40", Brown: "#6d4a2f",
+  Green: "#3f6212", Red: "#a33327", Yellow: "#d9a441", Teal: "#2e5f5d",
+};
+const SCAN_PATTERNS = ["Solid", "Striped", "Checked", "Printed", "Colour Block", "Textured", "Embroidered", "Washed", "Jacquard"];
+const SCAN_MATERIALS = ["Cotton", "Cotton Oxford", "Cotton Poplin", "Cotton Twill", "Heavy Cotton", "Cotton Jersey", "Denim", "Stretch Denim", "Leather", "Mesh", "Wool Blend", "Silk Blend", "Cotton Blend", "Poly-Viscose", "Suede", "Linen", "Jacquard Weave", "Velvet Blend", "Woven Cotton"];
+const SCAN_STYLES = ["Casual", "Smart Casual", "Classic", "Minimal", "Streetwear", "Sporty", "Traditional", "Trendy"];
+const SCAN_FITS = ["Slim", "Regular", "Relaxed", "Oversized"];
+const SCAN_SEASONS = ["All Season", "Summer", "Winter", "Monsoon"];
+
+/* Snaps a free-text provider value onto the app's taxonomy: exact
+   (case-insensitive) match first, then a contains match either way;
+   anything else falls back to the guess's field, so a vision result
+   can never put a value into the form that the form can't show. */
+function snapToTaxonomy(value: unknown, options: string[], fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const v = value.trim();
+  if (!v) return fallback;
+  const exact = options.find((o) => o.toLowerCase() === v.toLowerCase());
+  if (exact) return exact;
+  return options.find((o) => v.toLowerCase().includes(o.toLowerCase()) || o.toLowerCase().includes(v.toLowerCase())) ?? fallback;
+}
+
+/* Mirrors the client's slotForCategory so a vision-detected category
+   files into the same wardrobe slot the review form would choose. */
+function slotForCategoryServer(category: string): string {
+  const c = category.toLowerCase();
+  if (c.includes("kurta") || c.includes("sherwani") || c.includes("ethnic") || c.includes("saree") || c.includes("lehenga")) return "ethnic";
+  if (c.includes("jean") || c.includes("chino") || c.includes("trouser") || c.includes("pant") || c.includes("short")) return "bottom";
+  if (c.includes("sneaker") || c.includes("shoe") || c.includes("loafer") || c.includes("sandal") || c.includes("boot") || c.includes("jutti") || c.includes("mojari")) return "shoes";
+  if (c.includes("jacket") || c.includes("blazer") || c.includes("overshirt") || c.includes("coat") || c.includes("nehru")) return "outerwear";
+  if (c.includes("watch") || c.includes("belt") || c.includes("cap") || c.includes("accessor") || c.includes("bag") || c.includes("sunglass")) return "accessory";
+  return "top";
+}
+
+type ScanDetectedShape = {
+  name: string; category: string; slot: string; color: string; colorHex: string;
+  pattern: string; material: string; style: string; fit: string; season: string;
+  formality: number; suggestedPrice: number; imageKey: string | null;
+};
+
+/* One real vision read. Returns the detected garment, or null when
+   the provider can't be reached, refuses, or answers unusably — the
+   caller then falls back to the starting guess and says so. */
+async function geminiVisionDetect(
+  apiKey: string, bytes: Uint8Array, contentType: string, fallback: ScanDetectedShape,
+): Promise<ScanDetectedShape | null> {
+  const prompt = [
+    "You are the clothing scanner for a wardrobe app in India. Look at the photo and identify the single main garment in it.",
+    "Respond with JSON only, using exactly these fields:",
+    "name (a short product-style name that includes the colour, e.g. \"Navy Checked Cotton Shirt\"),",
+    `category (one of: ${SCAN_CATEGORIES.join(", ")}),`,
+    `color (one of: ${Object.keys(SCAN_COLORS).join(", ")}),`,
+    `pattern (one of: ${SCAN_PATTERNS.join(", ")}),`,
+    `material (one of: ${SCAN_MATERIALS.join(", ")}),`,
+    `style (one of: ${SCAN_STYLES.join(", ")}),`,
+    `fit (one of: ${SCAN_FITS.join(", ")}),`,
+    `season (one of: ${SCAN_SEASONS.join(", ")}),`,
+    "formality (an integer from 1 = very casual to 5 = very formal),",
+    "suggestedPrice (a typical Indian retail price for this kind of garment, in INR, as a plain number).",
+    "Read only what is actually visible in the photo — never invent a brand name, logo or text that is not there.",
+  ].join(" ");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25_000);
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: contentType, data: bytesToB64(bytes) } },
+          ],
+        }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
+      }),
+    });
+    if (!res.ok) return null;
+    const j = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const text = (j.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+    if (!text) return null;
+    let raw: Record<string, unknown>;
+    try {
+      raw = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")) as Record<string, unknown>;
+    } catch { return null; }
+    const category = snapToTaxonomy(raw.category, SCAN_CATEGORIES, fallback.category);
+    const color = snapToTaxonomy(raw.color, Object.keys(SCAN_COLORS), fallback.color);
+    const nameRaw = typeof raw.name === "string" ? raw.name.trim().slice(0, 90) : "";
+    const formalityRaw = typeof raw.formality === "number" && Number.isFinite(raw.formality) ? Math.round(raw.formality) : fallback.formality;
+    const priceRaw = typeof raw.suggestedPrice === "number" && Number.isFinite(raw.suggestedPrice) ? Math.round(raw.suggestedPrice) : fallback.suggestedPrice;
+    return {
+      name: nameRaw || fallback.name,
+      category,
+      slot: slotForCategoryServer(category),
+      color,
+      colorHex: SCAN_COLORS[color] ?? fallback.colorHex,
+      pattern: snapToTaxonomy(raw.pattern, SCAN_PATTERNS, fallback.pattern),
+      material: snapToTaxonomy(raw.material, SCAN_MATERIALS, fallback.material),
+      style: snapToTaxonomy(raw.style, SCAN_STYLES, fallback.style),
+      fit: snapToTaxonomy(raw.fit, SCAN_FITS, fallback.fit),
+      season: snapToTaxonomy(raw.season, SCAN_SEASONS, fallback.season),
+      formality: Math.max(1, Math.min(5, formalityRaw)),
+      suggestedPrice: Math.max(0, Math.min(1_000_000, priceRaw)),
+      imageKey: null,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /* Colour Season profiling: each wardrobe colour carries an undertone
@@ -744,9 +1059,9 @@ function careFor(item: { material: string; slot: string }): { method: string; ti
   return { method: "Machine wash cold, gentle cycle", tip: "Cold water, a gentle cycle and air-drying — most of the damage in a garment's life happens in the wash and the dryer, not on you." };
 }
 
-/* The demo-weather seam for any future date (Runway Planner): same
-   deterministic-by-date table as tomorrowWeather, so a plan made
-   tonight and the morning view always agree. */
+/* The demo-weather table for any future date (Runway Planner
+   fallback): deterministic by date, so a plan made tonight and the
+   morning view always agree when live weather is unavailable. */
 function weatherForOffset(daysAhead: number) {
   const t = new Date(now() + daysAhead * DAY);
   const dayNum = Math.floor(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()) / DAY);
@@ -897,6 +1212,9 @@ function resolveRunwayPlan(
     if (top) pairKeys.push(bottom ? `${top.id}-${bottom.id}` : `solo-${top.id}`);
     return {
       label: d.label, date: d.date, occasion: d.occasion, weatherLabel: d.weatherLabel,
+      /* Plans saved before live weather have no source on their days —
+         they were built from the demo table, so "demo" is the truth. */
+      source: d.source === "live" ? "live" : "demo",
       outfit: scoreOutfitItems(chosen, d.occasion || "Casual", d.weather || "Warm", "Smart Casual"),
       freshPieces: d.freshPieces ?? 0,
     };
@@ -1124,7 +1442,14 @@ function roiForItem(item: ItemOut, items: ItemOut[]) {
   };
 }
 
-const profileSchema = z.object({ id: z.number(), name: z.string(), email: z.string() });
+const profileSchema = z.object({
+  id: z.number(), name: z.string(), email: z.string(),
+  /* password | demo | google — how this account signs in. The
+     client uses it for honest account copy (and to offer Google
+     accounts an email-typed account-deletion confirmation instead
+     of a password they don't have). */
+  authProvider: z.string(),
+});
 
 /* ------------------------------------------------------------------ */
 /* Production auth — passwords + server-side sessions                  */
@@ -1275,6 +1600,193 @@ async function recordLoginFailure(db: Db, email: string): Promise<void> {
   `);
 }
 
+/* Password reset (migration 0013): codes live 10 minutes and are
+   single-use; verification attempts throttle exactly like login —
+   5 failures within 15 minutes locks reset attempts for that email
+   for 15 minutes — in their own table, so a reset lock never blocks
+   sign-in and a sign-in lock never blocks a reset. Every reset error
+   is generic: it never reveals whether the account exists, whether
+   a code was ever issued, or whether the code merely expired. */
+const RESET_CODE_TTL_MS = 10 * 60_000;
+const RESET_MAX_FAILURES = LOGIN_MAX_FAILURES;
+const RESET_FAILED_MESSAGE = "That code doesn't match or has expired — check the code, or request a new one.";
+const RESET_LOCKED_MESSAGE = "Too many reset attempts — try again in a few minutes.";
+
+async function recordResetFailure(db: Db, email: string): Promise<void> {
+  const t = now();
+  const newCount = sql`case when ${t} - reset_attempts.last_attempt_at < ${LOGIN_WINDOW_MS} then reset_attempts.failed_count + 1 else 1 end`;
+  await db.run(sql`
+    insert into reset_attempts (email, failed_count, last_attempt_at, locked_until)
+    values (${email}, 1, ${t}, null)
+    on conflict(email) do update set
+      failed_count = ${newCount},
+      locked_until = case when (${newCount}) >= ${RESET_MAX_FAILURES} then ${t + LOGIN_LOCK_MS} else null end,
+      last_attempt_at = ${t}
+  `);
+}
+
+/* ------------------------------------------------------------------ */
+/* Google sign-in — OAuth 2.0 authorization-code flow                  */
+/*                                                                     */
+/* startGoogleAuth mints a random state + nonce (only the state's      */
+/* SHA-256 hash is stored, 10-minute TTL, single-use) and returns      */
+/* Google's authorization URL; the browser goes to Google, and         */
+/* Google returns to the redirect URI — the app page itself — with     */
+/* ?code=…&state=…. The client hands both to googleSignIn, which       */
+/* consumes the state, exchanges the code at Google's token endpoint   */
+/* with the server-side client secret, and verifies the returned ID    */
+/* token WITH GOOGLE (the tokeninfo endpoint validates the signature   */
+/* and expiry; this server then checks audience, issuer, verified      */
+/* email and the nonce itself). The email and name used for sign-in    */
+/* come only from that verified token — never from the client.         */
+/*                                                                     */
+/* Credentials live in app_settings (Profile → Google Sign-In          */
+/* Settings): the client ID (public by design in OAuth — the one       */
+/* value a settings action may show), the client secret and the        */
+/* redirect URI. The secret is never returned by any action and        */
+/* never enters the client bundle. Until all three are saved, the      */
+/* login screen shows "Google sign-in isn't set up yet" instead of a   */
+/* broken button.                                                      */
+/*                                                                     */
+/* Rate limiting (issue 10) covers this flow too: failed callbacks     */
+/* count against a shared "google-callback" bucket in the same         */
+/* login_attempts table (5 failures in 15 minutes locks Google         */
+/* sign-in for 15 minutes), and once an email is verified its own      */
+/* lockout is honoured — a locked email cannot be signed into via      */
+/* Google either, and failures after verification count against it.    */
+/* Every callback error is the same generic message, so a response     */
+/* never reveals whether an email has an account.                      */
+/* ------------------------------------------------------------------ */
+
+const GOOGLE_CLIENT_ID_SETTING = "google_oauth_client_id";
+const GOOGLE_CLIENT_SECRET_SETTING = "google_oauth_client_secret";
+const GOOGLE_REDIRECT_URI_SETTING = "google_oauth_redirect_uri";
+const GOOGLE_STATE_TTL_MS = 10 * 60_000;
+const GOOGLE_CALLBACK_BUCKET = "google-callback";
+const GOOGLE_FAILED_MESSAGE = "Google sign-in didn't work — try again, or use your email and password.";
+const GOOGLE_NOT_CONFIGURED_MESSAGE = "Google sign-in isn't set up yet — it needs a (free) Google Cloud OAuth client. Add the client ID and secret under Profile → Google Sign-In Settings.";
+
+type GoogleOAuthConfig = { clientId: string; clientSecret: string; redirectUri: string };
+
+async function getGoogleOAuthConfig(db: Db): Promise<GoogleOAuthConfig | null> {
+  const clientId = await getSetting(db, GOOGLE_CLIENT_ID_SETTING);
+  const clientSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+  const redirectUri = await getSetting(db, GOOGLE_REDIRECT_URI_SETTING);
+  if (!clientId || !clientSecret || !redirectUri) return null;
+  return { clientId, clientSecret, redirectUri };
+}
+
+/* Signs a user in from a VERIFIED Google identity (email + name +
+   subject id out of an ID token Google itself validated). Shared by
+   the real callback and nothing else — there is no path into this
+   function that skips verification. Rules:
+   - the demo account can never be claimed or linked via Google;
+   - an email whose sign-ins are locked stays locked;
+   - an existing account signs in as-is: a password account keeps
+     password login and gains the Google link (its google_sub is set
+     on first link; a later sign-in with a different Google subject
+     for the same email is refused);
+   - a new email creates a Google account (no password) seeded with
+     the same real branded wardrobe register seeds. */
+async function completeGoogleSignIn(
+  db: Db,
+  identity: { email: string; name: string; sub: string },
+): Promise<{ profile: typeof schema.profiles.$inferSelect; seeded: boolean }> {
+  const email = identity.email;
+  if (email === DEMO_EMAIL) throw new Error(GOOGLE_FAILED_MESSAGE);
+  const attemptRows = await db.select().from(schema.loginAttempts)
+    .where(eq(schema.loginAttempts.email, email)).limit(1);
+  if (attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now()) {
+    throw new Error(LOGIN_LOCKED_MESSAGE);
+  }
+  const rows = await db.select().from(schema.profiles)
+    .where(eq(schema.profiles.email, email)).limit(1);
+  const existing = rows[0];
+  if (existing) {
+    if (existing.authProvider === "demo") {
+      await recordLoginFailure(db, email);
+      throw new Error(GOOGLE_FAILED_MESSAGE);
+    }
+    if (existing.googleSub && existing.googleSub !== identity.sub) {
+      await recordLoginFailure(db, email);
+      throw new Error(GOOGLE_FAILED_MESSAGE);
+    }
+    if (!existing.googleSub) {
+      await db.update(schema.profiles).set({ googleSub: identity.sub })
+        .where(eq(schema.profiles.id, existing.id));
+    }
+    await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
+    return { profile: { ...existing, googleSub: identity.sub }, seeded: false };
+  }
+  const name = identity.name.trim() || email.split("@")[0] || "Friend";
+  const inserted = await db.insert(schema.profiles).values({
+    name, email, passwordHash: null, authProvider: "google", googleSub: identity.sub,
+  }).returning();
+  const profile = inserted[0];
+  if (!profile) throw new Error(GOOGLE_FAILED_MESSAGE);
+  await seedNewAccount(db, profile.id);
+  await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
+  return { profile, seeded: true };
+}
+
+/* Verifies a Google ID token with Google and returns the identity
+   claims this app trusts. The tokeninfo endpoint validates the
+   token's signature and expiry against Google's own keys; on top of
+   that this checks the audience (must be THIS app's OAuth client),
+   the issuer, that the email is Google-verified, and the nonce
+   minted by startGoogleAuth. Returns null for anything invalid,
+   expired, forged or meant for another app — the caller turns every
+   one of those into the same generic refusal. */
+async function verifyGoogleIdToken(
+  idToken: string,
+  config: GoogleOAuthConfig,
+  expectedNonce: string,
+): Promise<{ email: string; name: string; sub: string } | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8_000);
+  let claims: Record<string, unknown> | null = null;
+  try {
+    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
+      signal: ctrl.signal,
+    });
+    if (res.status !== 200) return null;
+    claims = (await res.json()) as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!claims) return null;
+  const aud = typeof claims.aud === "string" ? claims.aud : "";
+  const iss = typeof claims.iss === "string" ? claims.iss : "";
+  const sub = typeof claims.sub === "string" ? claims.sub : "";
+  const emailRaw = typeof claims.email === "string" ? claims.email : "";
+  const exp = Number(claims.exp);
+  if (aud !== config.clientId) return null;
+  if (iss !== "accounts.google.com" && iss !== "https://accounts.google.com") return null;
+  if (!sub || !emailRaw || !Number.isFinite(exp) || exp * 1000 <= now()) return null;
+  if (claims.email_verified !== true && claims.email_verified !== "true") return null;
+  /* The nonce binds this token to the flow startGoogleAuth began.
+     tokeninfo echoes the token's claims; when it omits the nonce,
+     read it from the (already Google-validated) token payload. */
+  let nonce = typeof claims.nonce === "string" ? claims.nonce : "";
+  if (!nonce) {
+    try {
+      const payloadPart = idToken.split(".")[1] ?? "";
+      const b64 = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(atob(padded)) as Record<string, unknown>;
+      nonce = typeof payload.nonce === "string" ? payload.nonce : "";
+    } catch { nonce = ""; }
+  }
+  if (!nonce || nonce !== expectedNonce) return null;
+  return {
+    email: emailRaw.trim().toLowerCase(),
+    name: typeof claims.name === "string" ? claims.name : "",
+    sub,
+  };
+}
+
 /* sessionToken is optional in the schema only because the client
    attaches it automatically at the transport layer (see api.ts);
    requireAuth rejects any call where it is missing or invalid, so
@@ -1357,6 +1869,28 @@ const authResponse = z.object({
   needsRealUpgrade: z.boolean(),
 });
 
+/* deleteAccount's report: exact per-table counts of what was
+   permanently removed, so the UI can tell the user precisely what
+   was deleted rather than waving at "your data". */
+const deleteAccountResponse = z.object({
+  ok: z.literal(true),
+  report: z.object({
+    wardrobeItems: z.number(),
+    photos: z.number(),
+    savedOutfits: z.number(),
+    buyAnalyses: z.number(),
+    feedbackSignals: z.number(),
+    wearLogs: z.number(),
+    challenges: z.number(),
+    tomorrowPlans: z.number(),
+    loans: z.number(),
+    noBuyChallenges: z.number(),
+    resistedPurchases: z.number(),
+    runwayPlans: z.number(),
+    sessionsEnded: z.number(),
+  }),
+});
+
 export const Actions = {
   register: defineAction({
     description: "Creates a Vesh account with an email + password (PBKDF2-hashed server-side), seeds the real branded wardrobe, and returns a profile plus a server session token.",
@@ -1384,7 +1918,7 @@ export const Actions = {
       const session = await issueSession(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email },
+        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: true, needsRealUpgrade: false,
       };
@@ -1425,6 +1959,17 @@ export const Actions = {
       if (profile.authProvider === "demo" || email === DEMO_EMAIL) {
         throw new Error("That's the one-tap demo account — use “Continue with the demo account”, or create your own account with a password.");
       }
+      if (profile.authProvider === "google") {
+        /* A Google-created account has no password, so the claim
+           branch below must never treat it as a claimable pre-auth
+           account — anyone who knew the email could otherwise set a
+           password and take it over. (An account that linked Google
+           AFTER creating a password keeps its hash and never reaches
+           this branch.) Same generic message + failure count as any
+           bad sign-in: nothing reveals the account exists. */
+        await recordLoginFailure(db, email);
+        throw new Error(LOGIN_FAILED_MESSAGE);
+      }
       let claimed = false;
       if (!profile.passwordHash) {
         /* Pre-auth account (created under name + email demo sign-in):
@@ -1450,7 +1995,7 @@ export const Actions = {
       const needsRealUpgrade = claimed ? false : await needsRealUpgradeFor(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email },
+        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: false, needsRealUpgrade,
       };
@@ -1488,7 +2033,7 @@ export const Actions = {
       const needsRealUpgrade = seeded ? false : await needsRealUpgradeFor(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email },
+        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded, needsRealUpgrade,
       };
@@ -1526,7 +2071,401 @@ export const Actions = {
       const profiles = await db.select().from(schema.profiles)
         .where(eq(schema.profiles.id, session.userId)).limit(1);
       const p = profiles[0];
-      return { profile: p ? { id: p.id, name: p.name, email: p.email } : null };
+      return { profile: p ? { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider } : null };
+    },
+  }),
+
+  getGoogleAuthStatus: defineAction({
+    description: "Google sign-in availability for the login screen: whether a Google OAuth client is configured server-side, plus the client ID (public by design in OAuth). The client secret is never returned by any action. When this reports not configured, the login screen shows “Google sign-in isn't set up yet” instead of a broken button.",
+    request: z.object({}),
+    response: z.object({ configured: z.boolean(), clientId: z.string().nullable() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const config = await getGoogleOAuthConfig(db);
+      return { configured: config !== null, clientId: config?.clientId ?? null };
+    },
+  }),
+
+  startGoogleAuth: defineAction({
+    description: "Begins Google sign-in (OAuth 2.0 authorization-code flow): mints a random state + nonce, stores only the state's SHA-256 hash server-side (10 minutes, single-use), and returns Google's authorization URL for the browser to open. Fails with a plain not-set-up message when no Google OAuth client is configured.",
+    request: z.object({}),
+    response: z.object({ url: z.string() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const config = await getGoogleOAuthConfig(db);
+      if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
+      /* Opportunistic cleanup of expired states, then mint a fresh
+         single-use state + nonce pair for this attempt. */
+      await db.delete(schema.googleOauthStates)
+        .where(sql`${schema.googleOauthStates.expiresAt} <= ${now()}`);
+      const state = randomToken();
+      const nonce = randomToken();
+      await db.insert(schema.googleOauthStates).values({
+        stateHash: await sha256Hex(state),
+        nonce,
+        createdAt: new Date(),
+        expiresAt: new Date(now() + GOOGLE_STATE_TTL_MS),
+      });
+      const params = new URLSearchParams({
+        client_id: config.clientId,
+        redirect_uri: config.redirectUri,
+        response_type: "code",
+        scope: "openid email profile",
+        state,
+        nonce,
+        access_type: "online",
+        prompt: "select_account",
+      });
+      return { url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` };
+    },
+  }),
+
+  googleSignIn: defineAction({
+    description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token with Google (audience, issuer, expiry, verified email and nonce are all checked), then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message and counts toward the login rate limit.",
+    request: z.object({
+      code: z.string().min(1).max(4096),
+      state: z.string().min(1).max(200),
+    }),
+    response: authResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const config = await getGoogleOAuthConfig(db);
+      if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
+      /* Rate limiting (issue 10) applies to Google callbacks too:
+         five failed callbacks inside 15 minutes locks the flow for
+         15 minutes, exactly like five failed password sign-ins. */
+      const bucketRows = await db.select().from(schema.loginAttempts)
+        .where(eq(schema.loginAttempts.email, GOOGLE_CALLBACK_BUCKET)).limit(1);
+      if (bucketRows[0]?.lockedUntil && bucketRows[0].lockedUntil.getTime() > now()) {
+        throw new Error(LOGIN_LOCKED_MESSAGE);
+      }
+      const fail = async (): Promise<never> => {
+        await recordLoginFailure(db, GOOGLE_CALLBACK_BUCKET);
+        throw new Error(GOOGLE_FAILED_MESSAGE);
+      };
+      /* State first: it must be one startGoogleAuth minted, unexpired
+         and unused. It is consumed (deleted) before the exchange, so
+         no callback — successful or not — can ever be replayed. */
+      const stateHash = await sha256Hex(args.state);
+      const stateRows = await db.select().from(schema.googleOauthStates)
+        .where(eq(schema.googleOauthStates.stateHash, stateHash)).limit(1);
+      const stateRow = stateRows[0];
+      if (!stateRow) return fail();
+      await db.delete(schema.googleOauthStates)
+        .where(eq(schema.googleOauthStates.stateHash, stateHash));
+      if (stateRow.expiresAt.getTime() <= now()) return fail();
+      /* Exchange the code for tokens. The client secret never leaves
+         the server; Google's own errors (bad code, wrong client,
+         mismatched redirect URI) all become the same refusal. */
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      let idToken: string | null = null;
+      try {
+        const res = await fetch("https://oauth2.googleapis.com/token", {
+          method: "POST",
+          signal: ctrl.signal,
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            code: args.code,
+            client_id: config.clientId,
+            client_secret: config.clientSecret,
+            redirect_uri: config.redirectUri,
+            grant_type: "authorization_code",
+          }).toString(),
+        });
+        if (res.status === 200) {
+          const body = (await res.json()) as { id_token?: unknown };
+          idToken = typeof body.id_token === "string" ? body.id_token : null;
+        }
+      } catch { idToken = null; } finally {
+        clearTimeout(timer);
+      }
+      if (!idToken) return fail();
+      const identity = await verifyGoogleIdToken(idToken, config, stateRow.nonce);
+      if (!identity) return fail();
+      let outcome: { profile: typeof schema.profiles.$inferSelect; seeded: boolean };
+      try {
+        outcome = await completeGoogleSignIn(db, identity);
+      } catch (e) {
+        /* The verified-email lockout keeps login's own locked
+           message; demo / sub-mismatch refusals already recorded
+           their per-email failure inside completeGoogleSignIn and
+           surface as the generic Google failure. */
+        if (e instanceof Error && e.message === LOGIN_LOCKED_MESSAGE) throw e;
+        return fail();
+      }
+      const session = await issueSession(db, outcome.profile.id);
+      const needsRealUpgrade = outcome.seeded ? false : await needsRealUpgradeFor(db, outcome.profile.id);
+      ctx.invalidateQueries();
+      const p = outcome.profile;
+      return {
+        profile: { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider },
+        sessionToken: session.token, sessionExpiresAt: session.expiresAt,
+        seeded: outcome.seeded, needsRealUpgrade,
+      };
+    },
+  }),
+
+  getGoogleSettings: defineAction({
+    description: "Google Sign-In settings: reports whether Google sign-in is configured, the OAuth client ID and the redirect URI (both safe to show — the client ID is public by design in OAuth). The client secret is never returned — only whether one is saved.",
+    request: z.object({ ...authFields }),
+    response: z.object({
+      configured: z.boolean(),
+      clientId: z.string(),
+      redirectUri: z.string(),
+      secretConfigured: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const clientId = (await getSetting(db, GOOGLE_CLIENT_ID_SETTING)) ?? "";
+      const redirectUri = (await getSetting(db, GOOGLE_REDIRECT_URI_SETTING)) ?? "";
+      const secret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      return {
+        configured: Boolean(clientId && redirectUri && secret),
+        clientId, redirectUri, secretConfigured: Boolean(secret),
+      };
+    },
+  }),
+
+  saveGoogleSettings: defineAction({
+    description: "Google Sign-In settings: saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all.",
+    request: z.object({
+      ...authFields,
+      clientId: z.string().min(10).max(200),
+      clientSecret: z.string().max(200).optional(),
+      redirectUri: z.string().url().max(500),
+    }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const clientId = args.clientId.trim();
+      if (!clientId.endsWith(".apps.googleusercontent.com")) {
+        throw new Error("That doesn't look like a Google OAuth client ID — it ends in .apps.googleusercontent.com. Nothing was saved.");
+      }
+      const redirectUri = args.redirectUri.trim();
+      if (!redirectUri.startsWith("https://") && !redirectUri.startsWith("http://localhost")) {
+        throw new Error("The redirect URI must start with https:// (or http://localhost for local testing) — Google requires the same value in the Cloud Console. Nothing was saved.");
+      }
+      const newSecret = args.clientSecret?.trim() ?? "";
+      const existingSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      if (!newSecret && !existingSecret) {
+        throw new Error("Paste the OAuth client secret too — Google sign-in can't run without it. It's stored only on the server and never shown again.");
+      }
+      await setSetting(db, GOOGLE_CLIENT_ID_SETTING, clientId);
+      await setSetting(db, GOOGLE_REDIRECT_URI_SETTING, redirectUri);
+      if (newSecret) await setSetting(db, GOOGLE_CLIENT_SECRET_SETTING, newSecret);
+      ctx.invalidateQueries();
+      return { ok: true, configured: true };
+    },
+  }),
+
+  removeGoogleSettings: defineAction({
+    description: "Google Sign-In settings: removes the stored Google OAuth client ID, secret and redirect URI, turning Google sign-in off (the login screen goes back to “Google sign-in isn't set up yet”). Accounts already created or linked through Google are untouched.",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_CLIENT_ID_SETTING));
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_CLIENT_SECRET_SETTING));
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_REDIRECT_URI_SETTING));
+      ctx.invalidateQueries();
+      return { ok: true, configured: false };
+    },
+  }),
+
+  requestPasswordReset: defineAction({
+    description: "Password reset, step 1: if a password account exists for the email, generates a 6-digit reset code (only its SHA-256 hash is stored; it expires in 10 minutes and works once) and asks the user's agent to email it to the account's registered address via Gmail. The response is always the same generic success, so it never reveals whether an account exists. Standalone limitation: this deployment has no agent, so the code is minted but not emailed (delivery recorded as no-email-channel) until the deployer wires an email sender — see AUDIT.md.",
+    request: z.object({ email: z.string().email().max(120) }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      const rows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const profile = rows[0];
+      /* Only real password accounts can reset. The demo account is
+         passwordless by design; a Google-only account (no password
+         hash) has no password to reset either — an emailed code
+         must never become a back door that bolts a password onto
+         it. (A password account that later linked Google keeps its
+         hash and resets normally.) Unknown emails get the identical
+         silent success — nothing distinguishes the cases. */
+      if (profile && profile.authProvider !== "demo" && email !== DEMO_EMAIL
+        && (profile.authProvider !== "google" || profile.passwordHash)) {
+        const attemptRows = await db.select().from(schema.resetAttempts)
+          .where(eq(schema.resetAttempts.email, email)).limit(1);
+        const locked = Boolean(attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now());
+        const existingRows = await db.select().from(schema.passwordResets)
+          .where(eq(schema.passwordResets.email, email)).limit(1);
+        /* A code requested less than a minute ago is still fresh —
+           don't mint (and mail) another one yet. */
+        const tooSoon = Boolean(existingRows[0] && now() - existingRows[0].createdAt.getTime() < 60_000);
+        if (!locked && !tooSoon) {
+          const rand = new Uint32Array(1);
+          crypto.getRandomValues(rand);
+          const code = String(100_000 + ((rand[0] ?? 0) % 900_000));
+          const codeHash = await sha256Hex(code);
+          const createdAt = new Date();
+          const expiresAt = new Date(now() + RESET_CODE_TTL_MS);
+          await db.insert(schema.passwordResets).values({
+            email, codeHash, expiresAt, createdAt, delivery: "queued",
+          }).onConflictDoUpdate({
+            target: schema.passwordResets.email,
+            set: { codeHash, expiresAt, createdAt, delivery: "queued" },
+          });
+          /* The email itself is sent by the user's own agent through
+             the connected Gmail account (the declared send channel);
+             the action only queues it. Delivery status is recorded on
+             the row for honest reporting, never exposed in the
+             response — a failed send looks exactly like a sent one.
+             Standalone has no agent (see Ctx.agent in runtime.ts):
+             the code is still minted and stored, but nothing can mail
+             it, so delivery is recorded as "no-email-channel" and the
+             reset-by-email step is unavailable until the deployer
+             wires an email sender — see AUDIT.md. */
+          let delivery = "task-failed";
+          if (!ctx.agent) {
+            delivery = "no-email-channel";
+          } else try {
+            const task = await ctx.agent.spawnTask(
+              [
+                "Send ONE password-reset email for the Vesh wardrobe app, then stop.",
+                "Use the Gmail connector (users.messages.send) to send an email from the user's connected Gmail account with exactly this content:",
+                "",
+                `To: ${email}`,
+                "Subject: Your Vesh password reset code",
+                "Body:",
+                `Hi ${profile.name},`,
+                "",
+                `Your Vesh password reset code is: ${code}`,
+                "",
+                "Enter this code in the Vesh app within 10 minutes to set a new password. The code works once.",
+                "",
+                "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
+                "",
+                "— Vesh",
+                "",
+                "Do not send any other email, do not change anything else, and do not repeat the code anywhere else.",
+              ].join("\n"),
+            );
+            delivery = task && task.ok === false ? "task-failed" : "task-started";
+          } catch { delivery = "task-failed"; }
+          await db.update(schema.passwordResets).set({ delivery })
+            .where(eq(schema.passwordResets.email, email));
+        }
+      }
+      return { ok: true };
+    },
+  }),
+
+  resetPassword: defineAction({
+    description: "Password reset, step 2: redeems a reset code — sets the account's new PBKDF2 password hash, deletes the code (single-use), clears the reset/login attempt counters and ends every existing session for the account. Wrong, expired or unknown codes all fail with the same generic message and count toward the reset lockout (5 failures in 15 minutes locks reset attempts for 15 minutes).",
+    request: z.object({
+      email: z.string().email().max(120),
+      code: z.string().min(1).max(12),
+      newPassword: z.string().min(8).max(200),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      const attemptRows = await db.select().from(schema.resetAttempts)
+        .where(eq(schema.resetAttempts.email, email)).limit(1);
+      if (attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now()) {
+        throw new Error(RESET_LOCKED_MESSAGE);
+      }
+      const fail = async (): Promise<never> => {
+        await recordResetFailure(db, email);
+        throw new Error(RESET_FAILED_MESSAGE);
+      };
+      const profileRows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const profile = profileRows[0];
+      if (!profile || profile.authProvider === "demo" || email === DEMO_EMAIL) return fail();
+      const resetRows = await db.select().from(schema.passwordResets)
+        .where(eq(schema.passwordResets.email, email)).limit(1);
+      const reset = resetRows[0];
+      if (!reset || reset.expiresAt.getTime() <= now()) return fail();
+      const givenHash = await sha256Hex(args.code.trim());
+      let diff = givenHash.length ^ reset.codeHash.length;
+      for (let i = 0; i < Math.min(givenHash.length, reset.codeHash.length); i++) {
+        diff |= givenHash.charCodeAt(i) ^ reset.codeHash.charCodeAt(i);
+      }
+      if (diff !== 0) return fail();
+      /* Success: new hash in, code + counters out, and every existing
+         session ends — a password reset signs the account out
+         everywhere, so the new password is the only way back in. */
+      await db.update(schema.profiles)
+        .set({ passwordHash: await hashPassword(args.newPassword) })
+        .where(eq(schema.profiles.id, profile.id));
+      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, email));
+      await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, email));
+      await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
+      await db.delete(schema.sessions).where(eq(schema.sessions.userId, profile.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getVisionSettings: defineAction({
+    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan. The key itself is stored server-side and is never returned — only this boolean ever reaches the client.",
+    request: z.object({ ...authFields }),
+    response: z.object({ configured: z.boolean(), provider: z.string() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const key = await getSetting(db, GEMINI_KEY_SETTING);
+      return { configured: Boolean(key), provider: "Google Gemini vision" };
+    },
+  }),
+
+  saveVisionKey: defineAction({
+    description: "AI Scan settings: saves the user's Google Gemini API key server-side (app_settings) after verifying it against Google's API — a rejected key is not stored. The key is never returned by any action and never enters the client bundle.",
+    request: z.object({ ...authFields, apiKey: z.string().min(20).max(200) }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const apiKey = args.apiKey.trim();
+      /* Verify before storing: ask Google for the model the scan
+         uses. A 4xx means the key itself is wrong; a network failure
+         means we couldn't check, and an unchecked key isn't saved. */
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8_000);
+      let status = 0;
+      try {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}`, {
+          signal: ctrl.signal,
+          headers: { "x-goog-api-key": apiKey },
+        });
+        status = res.status;
+      } catch {
+        throw new Error("Couldn't reach Google to check that key — check your connection and try again. Nothing was saved.");
+      } finally {
+        clearTimeout(timer);
+      }
+      if (status !== 200) {
+        throw new Error("Google rejected that key — check you copied the whole Gemini API key and try again. Nothing was saved.");
+      }
+      await setSetting(db, GEMINI_KEY_SETTING, apiKey);
+      ctx.invalidateQueries();
+      return { ok: true, configured: true };
+    },
+  }),
+
+  removeVisionKey: defineAction({
+    description: "AI Scan settings: removes the stored Gemini API key, returning the scan to its honest starting-guess behaviour.",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GEMINI_KEY_SETTING));
+      ctx.invalidateQueries();
+      return { ok: true, configured: false };
     },
   }),
 
@@ -1570,7 +2509,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
       const p = rows[0];
-      return { profile: p ? { id: p.id, name: p.name, email: p.email } : null };
+      return { profile: p ? { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider } : null };
     },
   }),
 
@@ -1895,11 +2834,16 @@ export const Actions = {
   }),
 
   analyzeClothing: defineAction({
-    description: "Starting-guess scan: suggests a garment's category, colour, pattern, material, style and season from its filename or a chosen sample. The guess is a draft the user reviews and edits before adding — no confidence score is claimed.",
+    description: "Clothing scan. With a Gemini API key configured (Profile → AI Scan settings) and a photo supplied, the photo goes to Google Gemini vision and the result is its real reading of the garment (source \"vision\"). Otherwise this is the starting-guess scan: category/colour/pattern/material/style/season suggested from the filename or a chosen sample (source \"guess\"). Either way the result is a draft the user reviews and edits before adding — no confidence score is claimed.",
     request: z.object({
       ...authFields,
       hint: z.string().max(120).default(""),
       sampleIndex: z.number().int().min(0).max(5).default(0),
+      /* The uploaded photo itself (same validated shape addItem
+         accepts). Only sent onward to Gemini when a key is
+         configured; without a key it is ignored by the scan, exactly
+         as before — the browser's pixel read stays client-side. */
+      photo: photoArg.nullable().default(null),
     }),
     response: z.object({
       detected: z.object({
@@ -1908,9 +2852,13 @@ export const Actions = {
         formality: z.number(), suggestedPrice: z.number(), suggestedMrp: z.number().nullable(), imageKey: z.string().nullable(),
       }),
       steps: z.array(z.string()),
+      /* Which path produced this result — the UI labels the review
+         form from it, so a guess is never presented as a detection. */
+      source: z.enum(["vision", "guess"]),
+      providerNote: z.string(),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args); /* gate only — the scan guess reads no user rows */
+      await requireAuth(ctx, args); /* gate only — the scan reads no user rows */
       const samples = [
         { name: "H&M Navy Oversized Shirt", category: "Shirt", slot: "top", color: "Navy", colorHex: "#24365e", pattern: "Solid", material: "Cotton Poplin", style: "Casual", fit: "Oversized", season: "All Season", formality: 2, suggestedPrice: 1699, imageKey: "hero" as string | null },
         { name: "Zara Cream Overshirt", category: "Overshirt", slot: "outerwear", color: "Cream", colorHex: "#e7dcc3", pattern: "Solid", material: "Cotton Twill", style: "Minimal", fit: "Relaxed", season: "All Season", formality: 2, suggestedPrice: 2499, imageKey: "overshirt" as string | null },
@@ -1927,14 +2875,50 @@ export const Actions = {
       else if (h.includes("tee") || h.includes("t-shirt") || h.includes("tshirt")) idx = 2;
       else if (h.includes("overshirt") || h.includes("jacket")) idx = 1;
       else if (h.includes("shirt")) idx = 0;
-      const detected = samples[idx] ?? samples[0]!;
+      const sample = samples[idx] ?? samples[0]!;
+      // The guess carries a typical selling price only — MRP comes from
+      // the garment's own price tag, which the user enters on the form.
+      // Occasions are derived from the guess's formality band; fit,
+      // occasions and everything else stay editable on the review form.
+      const guessDetected = { ...sample, occasions: occasionsForFormality(sample.formality), suggestedMrp: null as number | null };
+
+      /* Real vision path: a configured Gemini key + an actual photo.
+         Any failure along the way (bad bytes, a format Gemini can't
+         take, a network/provider error, an unusable answer) falls
+         back to the guess above, and providerNote says so plainly. */
+      let detected = guessDetected;
+      let source: "vision" | "guess" = "guess";
+      let providerNote = "Starting guess — the photo was not read by a vision model. Add a Gemini API key in Profile → AI Scan to turn on real photo detection.";
+      if (args.photo) {
+        const db = ctx.db<typeof schema>();
+        const apiKey = await getSetting(db, GEMINI_KEY_SETTING);
+        if (apiKey) {
+          let decoded: { bytes: Uint8Array; contentType: string } | null = null;
+          try {
+            const d = decodePhotoBytes(args.photo);
+            decoded = { bytes: d.bytes, contentType: d.sniffed.contentType };
+          } catch { decoded = null; }
+          if (decoded && ["image/jpeg", "image/png", "image/webp"].includes(decoded.contentType)) {
+            const vision = await geminiVisionDetect(apiKey, decoded.bytes, decoded.contentType, sample);
+            if (vision) {
+              detected = { ...vision, occasions: occasionsForFormality(vision.formality), suggestedMrp: null as number | null };
+              source = "vision";
+              providerNote = "Read from your photo by Google Gemini vision — still check & fix before you add.";
+            } else {
+              providerNote = "Gemini vision didn't answer for this photo, so this is the filename starting guess — check & fix before you add.";
+            }
+          } else {
+            providerNote = "That photo couldn't be sent to Gemini vision, so this is the filename starting guess — check & fix before you add.";
+          }
+        }
+      }
       return {
-        // The guess carries a typical selling price only — MRP comes from
-        // the garment's own price tag, which the user enters on the form.
-        // Occasions are derived from the guess's formality band; fit,
-        // occasions and everything else stay editable on the review form.
-        detected: { ...detected, occasions: occasionsForFormality(detected.formality), suggestedMrp: null as number | null },
-        steps: ["Looking at your photo", "Detecting category", "Detecting colour", "Understanding style & fit", "Drafting your starting guess"],
+        detected,
+        steps: source === "vision"
+          ? ["Looking at your photo", "Reading category & colour with Gemini vision", "Checking pattern, material & style", "Drafting your detection"]
+          : ["Looking at your photo", "Detecting category", "Detecting colour", "Understanding style & fit", "Drafting your starting guess"],
+        source,
+        providerNote,
       };
     },
   }),
@@ -2346,25 +3330,44 @@ export const Actions = {
      weather / shopping API later without changing the client contract. */
 
   getWeatherOutfit: defineAction({
-    description: "Weather Stylist: returns today's demo weather card and an outfit from the user's wardrobe suited to it (weatherService seam — swap in a live weather API later).",
+    description: "Weather Stylist: returns Pune's weather — live from Open-Meteo when reachable (cached 30 minutes server-side), otherwise the demo reading, labelled via source — plus an outfit from the user's wardrobe suited to the actual temperature and rain, and the 8-day forecast.",
     request: z.object({ ...authFields, seed: z.number().int().min(0).default(0) }),
     response: z.object({
       weather: z.object({
         temp: z.number(), feelsLike: z.number(), humidity: z.number(), rainChance: z.number(),
         condition: z.string(), advice: z.string(),
+        source: z.enum(["live", "demo"]), fetchedAt: z.string(), location: z.string(),
+        forecast: z.array(z.object({
+          date: z.string(), tempMin: z.number(), tempMax: z.number(),
+          condition: z.string(), rainChance: z.number(),
+        })),
       }),
       outfit: outfitSchema,
     }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const items = await loadItems(ctx, userId);
-      const weather = { temp: 24, feelsLike: 26, humidity: 61, rainChance: 20, condition: "Warm & bright" };
-      const outfit = buildOutfit(items, "Casual", "Warm", "Smart Casual", args.seed);
+      const bundle = await getWeatherBundle(ctx);
+      const today = bundle.days[0] ?? demoWeatherBundle().days[0]!;
+      const outfit = buildOutfit(items, "Casual", today.engine, "Smart Casual", args.seed);
       const names = outfit.items.slice(0, 2).map((i) => `your ${i.name.toLowerCase()}`).join(" with ");
-      const advice = outfit.items.length
-        ? `It's warm today, so skip the heavy jacket. ${names.charAt(0).toUpperCase() + names.slice(1)} would work well — light layers, breathable fabrics, and only a ${weather.rainChance}% chance of rain.`
-        : "It's warm today — add a few light pieces to your wardrobe and Vesh will style the day for you.";
-      return { weather: { ...weather, advice }, outfit };
+      const advice = !outfit.items.length
+        ? `${today.advice ? `${today.advice} ` : ""}Add a few pieces to your wardrobe and Vesh will style the day for you.`
+        : bundle.source === "live"
+          ? `${today.advice} Today's pick — ${names} — is chosen for exactly this weather.`
+          : `It's warm today, so skip the heavy jacket. ${names.charAt(0).toUpperCase() + names.slice(1)} would work well — light layers, breathable fabrics, and only a ${today.rainChance}% chance of rain.`;
+      return {
+        weather: {
+          temp: today.temp, feelsLike: today.feelsLike, humidity: today.humidity,
+          rainChance: today.rainChance, condition: today.condition, advice,
+          source: bundle.source, fetchedAt: bundle.fetchedAt, location: PUNE.name,
+          forecast: bundle.days.map((d) => ({
+            date: d.date, tempMin: d.tempMin, tempMax: d.tempMax,
+            condition: d.condition, rainChance: d.rainChance,
+          })),
+        },
+        outfit,
+      };
     },
   }),
 
@@ -3105,29 +4108,34 @@ export const Actions = {
   }),
 
   getTomorrowPlan: defineAction({
-    description: "Tomorrow, Laid Out: returns tomorrow's demo weather and the plan the user laid out for tomorrow (if any), with its outfit resolved from the wardrobe.",
+    description: "Tomorrow, Laid Out: returns tomorrow's weather (live Open-Meteo forecast when reachable, else the demo reading, labelled via source) and the plan the user laid out for tomorrow (if any), with its outfit resolved from the wardrobe.",
     request: z.object({ ...authFields }),
     response: z.object({
       date: z.string(),
-      weather: z.object({ temp: z.number(), condition: z.string(), advice: z.string() }),
+      weather: z.object({
+        temp: z.number(), condition: z.string(), advice: z.string(),
+        source: z.enum(["live", "demo"]), fetchedAt: z.string(),
+      }),
       plan: z.object({ occasion: z.string(), note: z.string(), outfit: outfitSchema }).nullable(),
     }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
-      const w = tomorrowWeather();
+      const bundle = await getWeatherBundle(ctx);
+      const w = bundle.days[1] ?? demoWeatherBundle().days[1]!;
+      const weather = { temp: w.temp, condition: w.condition, advice: w.advice, source: bundle.source, fetchedAt: bundle.fetchedAt };
       const date = tomorrowDateStr();
       const rows = await db.select().from(schema.tomorrowPlans)
         .where(and(eq(schema.tomorrowPlans.userId, userId), eq(schema.tomorrowPlans.planDate, date)))
         .orderBy(desc(schema.tomorrowPlans.id));
       const row = rows[0];
-      if (!row) return { date, weather: { temp: w.temp, condition: w.condition, advice: w.advice }, plan: null };
+      if (!row) return { date, weather, plan: null };
       const items = await loadItems(ctx, userId);
       const byId = new Map(items.map((i) => [i.id, i]));
       const chosen = parseItemIds(row.itemIds).map((id) => byId.get(id)).filter((i): i is ItemOut => Boolean(i));
       return {
         date,
-        weather: { temp: w.temp, condition: w.condition, advice: w.advice },
+        weather,
         plan: {
           occasion: row.occasion, note: row.note,
           outfit: scoreOutfitItems(chosen, row.occasion || "Casual", w.engine, "Smart Casual"),
@@ -3137,7 +4145,7 @@ export const Actions = {
   }),
 
   setTomorrowPlan: defineAction({
-    description: "Tomorrow, Laid Out: picks tonight, from the wardrobe + tomorrow's weather + chosen occasion, the outfit for tomorrow and saves it as tomorrow's plan.",
+    description: "Tomorrow, Laid Out: picks tonight, from the wardrobe + tomorrow's weather (live Open-Meteo forecast when reachable, else the demo reading) + chosen occasion, the outfit for tomorrow and saves it as tomorrow's plan.",
     request: z.object({
       ...authFields,
       occasion: z.string().min(1).max(30),
@@ -3145,14 +4153,19 @@ export const Actions = {
     }),
     response: z.object({
       date: z.string(),
-      weather: z.object({ temp: z.number(), condition: z.string(), advice: z.string() }),
+      weather: z.object({
+        temp: z.number(), condition: z.string(), advice: z.string(),
+        source: z.enum(["live", "demo"]), fetchedAt: z.string(),
+      }),
       plan: z.object({ occasion: z.string(), note: z.string(), outfit: outfitSchema }),
     }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const items = await loadItems(ctx, userId);
-      const w = tomorrowWeather();
+      const bundle = await getWeatherBundle(ctx);
+      const w = bundle.days[1] ?? demoWeatherBundle().days[1]!;
+      const weather = { temp: w.temp, condition: w.condition, advice: w.advice, source: bundle.source, fetchedAt: bundle.fetchedAt };
       const date = tomorrowDateStr();
       const outfit = buildOutfit(items, args.occasion, w.engine, args.style, Math.floor(now() / DAY) % 97);
       const note = outfit.items.length
@@ -3166,7 +4179,7 @@ export const Actions = {
         itemIds: JSON.stringify(outfit.items.map((i) => i.id)), note,
       });
       ctx.invalidateQueries();
-      return { date, weather: { temp: w.temp, condition: w.condition, advice: w.advice }, plan: { occasion: args.occasion, note, outfit } };
+      return { date, weather, plan: { occasion: args.occasion, note, outfit } };
     },
   }),
 
@@ -3467,7 +4480,7 @@ export const Actions = {
   }),
 
   generateRunwayPlan: defineAction({
-    description: "Event Runway Planner: builds and saves a multi-day outfit plan for one event (Placement Week, College Fest, Wedding Week, Trip) — core pieces never headline twice until the wardrobe runs dry, every day's weather is checked, and the plan ships with a pack checklist of the real pieces used.",
+    description: "Event Runway Planner: builds and saves a multi-day outfit plan for one event (Placement Week, College Fest, Wedding Week, Trip) — core pieces never headline twice until the wardrobe runs dry, every day is checked against its weather (live Open-Meteo forecast when reachable, else the demo reading — each day records its source), and the plan ships with a pack checklist of the real pieces used.",
     request: z.object({
       ...authFields,
       eventType: z.enum(["Placement Week", "College Fest", "Wedding Week", "Trip"]),
@@ -3478,6 +4491,7 @@ export const Actions = {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const items = await loadItems(ctx, userId);
+      const bundle = await getWeatherBundle(ctx);
       const cfg = RUNWAY_EVENTS[args.eventType]!;
       const templates = cfg.days.slice(0, args.days);
       const usedCore = new Set<number>();
@@ -3485,8 +4499,16 @@ export const Actions = {
       const seenPieces = new Set<number>();
       const usedNames: string[] = [];
       const stored: RunwayDayStored[] = templates.map((tpl, idx) => {
-        const { entry, date } = weatherForOffset(idx + 1);
-        const outfit = buildRunwayOutfit(items, tpl.occasion, entry.engine, tpl.style, usedCore, usedPairs, idx + 1);
+        /* Day idx+1 of the shared bundle covers every runway day
+           (the forecast runs 8 days); a day the bundle somehow lacks
+           falls back to the demo table and records source "demo". */
+        const forecastDay = bundle.days[idx + 1];
+        const fallback = weatherForOffset(idx + 1);
+        const engine = forecastDay ? forecastDay.engine : fallback.entry.engine;
+        const date = forecastDay ? forecastDay.date : fallback.date;
+        const temp = forecastDay ? forecastDay.temp : fallback.entry.temp;
+        const condition = forecastDay ? forecastDay.condition : fallback.entry.condition;
+        const outfit = buildRunwayOutfit(items, tpl.occasion, engine, tpl.style, usedCore, usedPairs, idx + 1);
         const freshPieces = outfit.items.filter((i) => !seenPieces.has(i.id)).length;
         for (const i of outfit.items) {
           seenPieces.add(i.id);
@@ -3497,8 +4519,9 @@ export const Actions = {
         const bottom = outfit.items.find((i) => i.slot === "bottom");
         if (top && bottom) usedPairs.add(`${top.id}-${bottom.id}`);
         return {
-          label: tpl.label, date, occasion: tpl.occasion, weather: entry.engine,
-          weatherLabel: `${entry.temp}°C · ${entry.condition}`,
+          label: tpl.label, date, occasion: tpl.occasion, weather: engine,
+          weatherLabel: `${temp}°C · ${condition}`,
+          source: forecastDay ? bundle.source : "demo",
           itemIds: outfit.items.map((i) => i.id), freshPieces,
         };
       });
@@ -4396,6 +5419,78 @@ export const Actions = {
       ));
       ctx.invalidateQueries();
       return { ok: true, deletedItems: before.length };
+    },
+  }),
+
+  deleteAccount: defineAction({
+    description: "True account deletion (AUDIT issue 12): after confirmation — the account password, or for a Google account (which has no password) typing the account email — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) — and reports exactly what was deleted. The shared demo account cannot be deleted this way.",
+    request: z.object({ ...authFields, password: z.string().min(1).max(200) }),
+    response: deleteAccountResponse,
+    async handler(ctx, args): Promise<z.infer<typeof deleteAccountResponse>> {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const profileRows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.id, userId)).limit(1);
+      const profile = profileRows[0];
+      if (!profile) throw new Error("That account no longer exists.");
+      if (profile.authProvider === "demo" || profile.email === DEMO_EMAIL) {
+        throw new Error("The shared demo account can't be deleted — it's the one-tap account everyone tries. Create your own account if you'd like one you can delete.");
+      }
+      /* Confirmation is the gate: a stolen session alone must not be
+         enough to erase an account. Password accounts confirm with
+         their password; a Google account has no password, so it
+         confirms by typing its own account email instead. */
+      if (profile.passwordHash) {
+        if (!(await verifyPassword(args.password, profile.passwordHash))) {
+          throw new Error("Incorrect password — account not deleted.");
+        }
+      } else if (profile.authProvider === "google") {
+        if (args.password.trim().toLowerCase() !== profile.email) {
+          throw new Error("Type your account email exactly to confirm — account not deleted.");
+        }
+      } else {
+        throw new Error("Incorrect password — account not deleted.");
+      }
+      const countOf = async (rows: Array<{ id: number }>) => rows.length;
+      const itemRows = await db.select({ id: schema.wardrobeItems.id, photoBlobKey: schema.wardrobeItems.photoBlobKey })
+        .from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
+      const report = {
+        wardrobeItems: itemRows.length,
+        photos: itemRows.filter((r) => r.photoBlobKey).length,
+        savedOutfits: await countOf(await db.select({ id: schema.savedOutfits.id }).from(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId))),
+        buyAnalyses: await countOf(await db.select({ id: schema.buyAnalyses.id }).from(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId))),
+        feedbackSignals: await countOf(await db.select({ id: schema.feedback.id }).from(schema.feedback).where(eq(schema.feedback.userId, userId))),
+        wearLogs: await countOf(await db.select({ id: schema.wearLogs.id }).from(schema.wearLogs).where(eq(schema.wearLogs.userId, userId))),
+        challenges: await countOf(await db.select({ id: schema.itemChallenges.id }).from(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId))),
+        tomorrowPlans: await countOf(await db.select({ id: schema.tomorrowPlans.id }).from(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId))),
+        loans: await countOf(await db.select({ id: schema.loans.id }).from(schema.loans).where(eq(schema.loans.userId, userId))),
+        noBuyChallenges: await countOf(await db.select({ id: schema.noBuyChallenges.id }).from(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId))),
+        resistedPurchases: await countOf(await db.select({ id: schema.resistedPurchases.id }).from(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId))),
+        runwayPlans: await countOf(await db.select({ id: schema.runwayPlans.id }).from(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId))),
+        sessionsEnded: await countOf(await db.select({ id: schema.sessions.id }).from(schema.sessions).where(eq(schema.sessions.userId, userId))),
+      };
+      /* Photos first (blobs outlive rows if this order flips), then
+         every user-scoped table, then the email-keyed auth rows,
+         then the profile itself. */
+      await deleteAllUserPhotoBlobs(ctx, userId);
+      await db.delete(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId));
+      await db.delete(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId));
+      await db.delete(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId));
+      await db.delete(schema.loans).where(eq(schema.loans.userId, userId));
+      await db.delete(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId));
+      await db.delete(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId));
+      await db.delete(schema.wearLogs).where(eq(schema.wearLogs.userId, userId));
+      await db.delete(schema.feedback).where(eq(schema.feedback.userId, userId));
+      await db.delete(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId));
+      await db.delete(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
+      await db.delete(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
+      await db.delete(schema.sessions).where(eq(schema.sessions.userId, userId));
+      await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, profile.email));
+      await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, profile.email));
+      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, profile.email));
+      await db.delete(schema.profiles).where(eq(schema.profiles.id, userId));
+      ctx.invalidateQueries();
+      return { ok: true, report };
     },
   }),
 

@@ -113,7 +113,12 @@ Wardrobe rows → Style DNA + Preference weights + AI Memory
   like the color, Perfect…) stored via `recordDetailedFeedback`.
 - **Buy/Skip**: verdicts now show Wardrobe ROI + AI Confidence next
   to the existing breakdown.
-- **Profile**: Export / Reset Demo / Delete My Data controls.
+- **Profile**: Export / Reset Demo / Delete My Data controls, plus
+  (2026-12-02) true Delete My Account (password-confirmed; Google
+  accounts confirm by typing their email), the AI Scan Settings
+  section for the Gemini vision key, and the Google Sign-In
+  Settings section for the OAuth client behind "Continue with
+  Google" (see the Google sign-in bullet under Security).
 - **Ask Vesh**: routes ROI, health, evolution, confidence and
   memory questions to the Intelligence hub; buy questions still route
   to the full purchase pipeline (analysis + duplicates + gaps + ROI).
@@ -139,8 +144,9 @@ no UI redesign, no new state silo:
 - **Event Runway Planner**: new `runway_plans` table (migration
   0011); Placement Week, College Fest, Wedding Week or Trip, 3–7
   days, with zero repeated outfits (`allUnique` computed from the
-  actual pairs). Weather per day uses the same deterministic
-  demo-weather seam, labelled demo in the UI. Saved plans re-resolve
+  actual pairs). Weather per day used the deterministic demo-weather
+  seam until 2026-12-02, when the live Open-Meteo bundle replaced
+  it (each day now records its weather source). Saved plans re-resolve
   against the live wardrobe at read.
 - **Style Time Machine**: derived from real `wear_logs` + feedback,
   bucketed by month — no new table, nothing backfilled. The demo
@@ -159,6 +165,7 @@ no UI redesign, no new state silo:
 `exportMyData` includes them. See `docs/DATA-PLAN.md` for the full
 per-feature data plan and the sandbox verification of this wave.
 
+
 ## Security & privacy foundations (§22)
 
 - Production authentication (2026-11-16, migration 0008): email +
@@ -175,12 +182,19 @@ per-feature data plan and the sandbox verification of this wave.
   password login; the one-tap demo account stays passwordless,
   is recognised by email + provider, and can never be claimed.
   Login rate limiting landed 2026-11-21 (migration 0009 — see
-  AUDIT.md issue 10). Remaining: password reset (needs an email
-  channel), true account deletion — see AUDIT.md.
+  AUDIT.md issue 10). Password reset and true account deletion
+  landed 2026-12-02 (migration 0013 — see the auth-completion
+  bullet below), closing the last open auth items in AUDIT.md.
 - All inputs are validated with Zod schemas (lengths, ranges, enums)
   on every action; prices and counts are range-capped.
-- No API keys exist today and none are in the client bundle;
-  `.env.example` documents the future server-side variables.
+- Server-side secrets live only in `app_settings` (migration
+  0013): the user's own Google Gemini key for the vision scan, and
+  (2026-12-02) the Google OAuth client ID / secret / redirect URI
+  behind Google sign-in. No action ever returns a secret — settings
+  report only whether one is configured (the OAuth client ID,
+  public by design, is the one value shown) — and none of it enters
+  the client bundle. `.env.example` documents the setup and the
+  future server-side variables.
 - Uploaded wardrobe photos (2026-11-28, migration 0010): the photo a
   user uploads in Add Clothing is now saved with the item. The client
   downscales it in the browser (longest edge 1200px, re-encoded JPEG)
@@ -198,15 +212,149 @@ per-feature data plan and the sandbox verification of this wave.
   Demo Reset, real-wardrobe upgrade) delete all of the user's photo
   blobs first. A missing/corrupt blob resolves to no photo and the
   item falls back to its `imageKey` / colour tile — it never breaks
-  the wardrobe. The photo is stored as-is: the scan remains a
-  labelled starting guess and never "reads" the image; no confidence
-  score was added.
+  the wardrobe.
+- Upload upgrade (2026-11-30 — bulk + smarter scan + crop/rotate):
+  Add Clothing now takes many photos at once (multi-pick, drag-drop
+  of several files, or the camera via a `capture` input) into a
+  review queue: each entry carries its own editable form, a
+  quick-add with its guess values, a skip, and an advisory duplicate
+  warning (same category + same colour or a shared distinctive name
+  word, computed client-side from the same `listItems` rows — never
+  blocking). The starting guess's colour now comes from the photo
+  itself: the browser measures the dominant colour from the actual
+  pixels (centre-weighted nearest-palette statistics over a 96px
+  transform), plus a light/dark read and a pattern read only where
+  the pixels support one (solid ≥78% dominant; stripes/checks from
+  colour banding across a cell grid; two-colour block) — the review
+  screen shows what was measured ("Read from this photo's pixels:
+  colour Navy, dark tone, 62% of the frame"). This is pixel
+  statistics, not AI recognition: category/material/style still come
+  from the unchanged filename/sample fallback (`analyzeClothing`),
+  which is also what runs when the pixel read finds nothing useful;
+  the guess stays labelled "Starting guess — check & fix before you
+  add", every field stays editable, and no confidence score exists.
+  Each queue photo can be cropped (drag frame + corner handles) and
+  rotated in 90° steps before adding; one transform pipeline
+  (`drawTransformed`) renders the editor preview, the pixel read and
+  the saved 1200px JPEG, so what is cropped is exactly what is
+  measured and stored, and applying a crop re-measures the colour
+  (fields the user already corrected by hand are not overwritten).
+  No schema change and no new actions were needed: `addItem` already
+  accepted the photo, and the queue is client state over the same
+  wardrobe rows.
 - Export My Data returns wardrobe + outfits + analyses + feedback as
   JSON, plus a `photos` section listing each saved photo with the
   piece it belongs to and a link to the stored image; Delete My Data
   permanently removes all wardrobe-related rows and the stored
   photos with them (account kept so the user can re-seed or start
   fresh).
+- Live weather (2026-12-02): the fixed 24°C demo card is replaced by
+  real weather from Open-Meteo (free, no key) for Pune
+  (18.52, 73.86). `getWeatherBundle` in the actions fetches current
+  conditions + an 8-day daily forecast (Asia/Kolkata), caches the
+  bundle server-side in `app_settings` for 30 minutes, and every
+  consumer reads the same bundle: `getWeatherOutfit` (Weather
+  Stylist + the dashboard forecast strip), `getTomorrowPlan` /
+  `setTomorrowPlan` (Tomorrow, Laid Out) and `generateRunwayPlan`
+  (each runway day records its weather source). The outfit engine's
+  weather band (Cold/Cool/Warm/Hot/Rainy) is derived from the real
+  temperature and rain probability, so picks genuinely change with
+  the sky. Every surface labels the reading: "Live weather —
+  Open-Meteo · fetched <time>" when live. When the fetch fails and
+  no usable cache exists, the bundle falls back to the old demo
+  readings and `source: "demo"` renders as a demo label everywhere —
+  the fallback is never presented as live; a stale-but-real cached
+  reading keeps `source: "live"` with its true fetch time.
+- Real AI scan (2026-12-02): `analyzeClothing` now accepts the
+  uploaded photo. When a Gemini API key is configured, the photo
+  goes to Google Gemini vision (`gemini-2.5-flash`,
+  `generateContent`) and the result is its real reading — category,
+  colour, pattern, material, style, fit, season, formality and a
+  typical ₹ price — with every field snapped to the app's own
+  taxonomy so it lands cleanly in the editable review form
+  (`source: "vision"`). Without a key, or when the call fails, the
+  previous behaviour is untouched (pixel-measured colour in the
+  browser + filename/sample guess, `source: "guess"`), and the form
+  is labelled from the source — "Detected by Gemini vision" vs
+  "Starting guess" — with no fake confidence either way. The key is
+  managed in Profile → AI Scan Settings (`getVisionSettings` /
+  `saveVisionKey` / `removeVisionKey`): it is verified against
+  Google before being stored, lives only in `app_settings`, and is
+  never returned to the client. Until a key is saved, no vision call
+  can run — the integration is wired and the fallback verified, the
+  first real detection awaits a key.
+- Auth completion (2026-12-02, migration 0013): (a) `deleteAccount`
+  — true account deletion. After password confirmation it deletes
+  the profile, every session, and all user data (wardrobe + stored
+  photo blobs, saved outfits, analyses, feedback, wear logs,
+  challenges, tomorrow plans, loans, no-buy challenges, resisted
+  purchases, runway plans) plus the email-keyed login/reset attempt
+  rows, and returns a per-table report of exactly what was deleted.
+  The shared demo account refuses deletion (it has no password).
+  (b) Password reset — `requestPasswordReset` mints a 6-digit code
+  (only its SHA-256 hash is stored in `password_resets`; 10-minute
+  expiry, single-use) and queues the email through the user's own
+  agent via the connected Gmail account (`users.messages.send`);
+  the response is the same generic success for real, unknown and
+  demo emails. Standalone note: this deployment has no agent, so
+  the code is minted but not emailed (delivery
+  `"no-email-channel"` — see AUDIT.md's 2026-12-02 standalone
+  update); reset by email is unavailable on a Render deploy until
+  an email sender is wired. `resetPassword` redeems the code: sets the new
+  PBKDF2 hash, deletes the code, clears the login + reset counters
+  and ends every session for the account. Verification attempts
+  throttle exactly like login (5 failures in 15 minutes locks that
+  email's resets for 15 minutes) in their own `reset_attempts`
+  table, and every reset error is generic. Login rate limiting,
+  PBKDF2 hashing and 30-day sessions are unchanged.
+- Google sign-in (2026-12-02, migration 0014): "Continue with
+  Google" on the login screen runs the standard OAuth 2.0
+  authorization-code flow, server-side. `startGoogleAuth` mints a
+  random state + nonce — only the state's SHA-256 hash is stored
+  (`google_oauth_states`, 10-minute TTL, single-use) — and returns
+  Google's authorization URL; the browser goes to Google and Google
+  returns to the configured redirect URI, which is the app page
+  itself (on the public standalone site, its home address, e.g.
+  https://vesh.in/ — it must be registered word-for-word as an
+  Authorized redirect URI in Google Cloud Console). The client
+  picks `?code=…&state=…` off the address on load and hands both to
+  `googleSignIn`, which consumes the state, exchanges the code at
+  Google's token endpoint with the server-side client secret, and
+  verifies the returned ID token WITH Google: the tokeninfo
+  endpoint validates the signature and expiry, and the server then
+  checks the audience (this app's client ID), the issuer
+  (accounts.google.com), that the email is Google-verified, and the
+  nonce. The email/name come only from that verified token — never
+  from the client. On a verified email: an existing account signs
+  in as-is (a password account gains `profiles.google_sub` as its
+  Google link and keeps password login; a later Google sign-in with
+  a different Google subject for that email is refused), a new
+  email creates a Google account (`auth_provider = "google"`, no
+  password) seeded by the same `seedNewAccount` register uses, and
+  either way a normal 30-day server session is issued. The demo
+  account can never be claimed or linked via Google. Security
+  carries over: failed callbacks count toward a shared rate-limit
+  bucket in `login_attempts` (5 in 15 minutes locks Google sign-in
+  for 15 minutes), a verified email's own login lockout is honoured
+  (Google can't bypass it), every callback error is one generic
+  message, and logout revokes the session as usual. Two takeover
+  holes the new account type would have opened are closed: password
+  login's pre-auth claim branch refuses Google accounts (they have
+  no hash to claim), and password reset won't set a password on a
+  Google-only account; Google accounts confirm account deletion by
+  typing their email instead of a password. Credentials are managed
+  in Profile → Google Sign-In Settings (`getGoogleSettings` /
+  `saveGoogleSettings` / `removeGoogleSettings`); until they're
+  saved, the login button shows "Google sign-in isn't set up yet".
+  Honest status: the flow, state/nonce handling, the live code
+  exchange and every refusal path are built and sandbox-verified,
+  but NO real Google sign-in has run yet — no Google Cloud OAuth
+  client exists. The first real sign-in needs a free Google Cloud
+  OAuth client (Web application) whose client ID + secret are saved
+  in the app and whose Authorized redirect URI is the app's page
+  address; the positive verified-token path (create / link /
+  session on a real Google identity) is implemented but explicitly
+  unverified until then.
 
 ## Performance (§30)
 

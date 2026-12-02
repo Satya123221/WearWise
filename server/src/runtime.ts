@@ -228,6 +228,14 @@ export interface Ctx {
   readonly blobs: BlobClient;
   /** Cross-client refetch signal; a no-op standalone (the client refetches itself). */
   invalidateQueries(_invalidation?: unknown): void;
+  /** Agent task spawner (Muse-hosted builds only). A standalone
+      deployment has no agent, so this is absent and actions that
+      need one — today only the password-reset email in
+      `requestPasswordReset` — degrade honestly (delivery recorded
+      as "no-email-channel") instead of crashing. */
+  readonly agent?: {
+    spawnTask(prompt: string): Promise<{ ok?: boolean } | null>;
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -248,7 +256,7 @@ export interface Runtime {
 /**
  * Open (creating if needed) the SQLite database at
  * `<dataDir>/vesh.db` and run the Drizzle migrations in
- * `<rootDir>/drizzle` (0001–0012). Photo bytes live in
+ * `<rootDir>/drizzle` (0001–0014). Photo bytes live in
  * `<dataDir>/photos/`, keyed exactly as before.
  */
 export function createRuntime(options: {

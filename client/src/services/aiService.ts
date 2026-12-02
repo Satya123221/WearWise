@@ -308,6 +308,43 @@ export const aiService = {
     return api.deleteMyData({ userId });
   },
 
+  /** True account deletion (AUDIT issue 12): password-confirmed,
+      permanent — profile, sessions and every data table. Returns the
+      server's per-table deletion report. */
+  async deleteAccount(userId: number, password: string) {
+    return api.deleteAccount({ userId, password });
+  },
+
+  /** AI Scan settings: whether a Gemini key is configured (the key
+      itself is server-side only and never comes back). */
+  async getVisionSettings(userId: number) {
+    return api.getVisionSettings({ userId });
+  },
+
+  async saveVisionKey(userId: number, apiKey: string) {
+    return api.saveVisionKey({ userId, apiKey });
+  },
+
+  async removeVisionKey(userId: number) {
+    return api.removeVisionKey({ userId });
+  },
+
+  /** Google Sign-In settings: configuration state only — the client
+      ID and redirect URI may be shown; the client secret is
+      server-side only and never comes back (only whether one is
+      saved). */
+  async getGoogleSettings(userId: number) {
+    return api.getGoogleSettings({ userId });
+  },
+
+  async saveGoogleSettings(userId: number, input: { clientId: string; clientSecret?: string; redirectUri: string }) {
+    return api.saveGoogleSettings({ userId, ...input });
+  },
+
+  async removeGoogleSettings(userId: number) {
+    return api.removeGoogleSettings({ userId });
+  },
+
   /** Demo Mode (§20): restore the original demo wardrobe + history. */
   async resetDemoWardrobe(userId: number) {
     return api.resetDemoWardrobe({ userId });
