@@ -296,11 +296,28 @@ per-feature data plan and the sandbox verification of this wave.
   expiry, single-use) and queues the email through the user's own
   agent via the connected Gmail account (`users.messages.send`);
   the response is the same generic success for real, unknown and
-  demo emails. Standalone note: this deployment has no agent, so
-  the code is minted but not emailed (delivery
-  `"no-email-channel"` — see AUDIT.md's 2026-12-02 standalone
-  update); reset by email is unavailable on a Render deploy until
-  an email sender is wired. `resetPassword` redeems the code: sets the new
+  demo emails. Standalone email (2026-12-03): where there is no
+  agent (the Render deploy), the same action sends the code
+  through Resend instead — a plain `fetch` POST to
+  `https://api.resend.com/emails`, no new dependency — when Email
+  Settings are configured, and records `no-email-channel` on the
+  reset row when they aren't (the code exists, nothing can mail
+  it). The send outcome is recorded on `password_resets.delivery`
+  (`resend:<message id>` / `resend-failed`), never exposed in the
+  response. Credentials are managed in Profile → Email Settings
+  (`getEmailSettings` / `saveEmailSettings` /
+  `removeEmailSettings`): a sending-only Resend API key + From
+  address in `app_settings` (no new migration); the key is stored
+  server-side only, never returned, and is verified against
+  Resend before a new one is stored (an intentionally empty POST
+  — Resend authenticates before validating, so a live sending key
+  answers 422 and a bogus one 401). Honest status: settings,
+  refusals and the generic-response/lockout behaviour are
+  sandbox-verified, but live delivery is NOT — no Resend account
+  or verified domain exists yet, and Resend only delivers to real
+  recipients from a verified domain, so the end-to-end reset on a
+  standalone deploy waits on vesh.in being bought and verified
+  with Resend. `resetPassword` redeems the code: sets the new
   PBKDF2 hash, deletes the code, clears the login + reset counters
   and ends every session for the account. Verification attempts
   throttle exactly like login (5 failures in 15 minutes locks that
@@ -355,6 +372,191 @@ per-feature data plan and the sandbox verification of this wave.
   address; the positive verified-token path (create / link /
   session on a real Google identity) is implemented but explicitly
   unverified until then.
+- Owner lockdown of the global secrets (2026-12-03, audit C1,
+  migration 0015): the provider secrets in `app_settings` are
+  app-wide, so they now belong to exactly one account — the owner.
+  `getOwnerId` resolves the owner from the `owner_user_id` setting;
+  when it's absent it adopts (and records) the earliest non-demo
+  password account, so an existing install gains an owner with no
+  manual step, and `register` calls `claimOwnershipIfFree`, so on a
+  fresh install the first password account to register claims
+  ownership. The demo account can never be owner. All six
+  save/remove settings actions (`saveVisionKey` / `removeVisionKey`,
+  `saveGoogleSettings` / `removeGoogleSettings`, `saveEmailSettings`
+  / `removeEmailSettings`) plus `saveGrievanceContact` run
+  `requireOwner`: live session + owner account + the owner's account
+  password re-entered (the deleteAccount confirmation pattern) — a
+  hijacked session alone can't rotate the secrets. Non-owners
+  (demo included) still call the settings GETs but receive only
+  configured/not-configured state (`isOwner: false`, value fields
+  blanked); the Profile forms render only for the owner. Provider
+  verification is unchanged (Gemini key checked with Google, Resend
+  key probed against Resend, both before storing; secrets never
+  returned). `saveGoogleSettings` additionally allowlists the
+  redirect URI (`isAllowedRedirectUri`): only `https://vesh.in`
+  (and subdomains) or localhost — any other origin is refused, so a
+  swapped OAuth client can't redirect sign-ins elsewhere. Every
+  successful change is written to `config_audit_log` (actor, change,
+  time — never a secret value) and is readable only by the owner
+  via `getConfigAuditLog`, surfaced in Profile → Owner —
+  Configuration Audit Log. `unlinkGoogle` clears a caller's own
+  `profiles.google_sub` (previously set-only); a Google-only
+  account (no password) can't unlink, since Google is its only
+  sign-in. Deleting the owner account releases ownership (the
+  setting is cleared; the next earliest password account is
+  adopted on next consult).
+- Privacy Policy + Terms (2026-12-03, audit C2): the footer's old
+  toast buttons are now real in-app pages (`privacy` / `terms`
+  views, reachable signed-out). The Privacy Policy is written for
+  the DPDP Act 2023: data collected + purposes, Data Principal
+  rights (access → Export My Data, correction → in-app editing,
+  erasure → Delete My Data / Delete Account, grievance → Grievance
+  Officer), retention, 18+ children's-data rule, the processors and
+  exactly what each receives (Gemini: scan photos when keyed;
+  Google: identity for sign-in; Resend/Gmail: name + email + code;
+  Open-Meteo: city-level weather lookup), transfers outside India,
+  and Indian governing law / Pune jurisdiction. The grievance
+  contact is the `grievance_email` app setting served by
+  `getGrievanceContact`; until the owner sets a real inbox it
+  defaults to the placeholder `grievance@vesh.in` and the policy
+  page flags it as a placeholder next to the address. Terms cover
+  the service, acceptable use, user content ownership, the app's
+  honest AI labels, a trademark/affiliate disclaimer for catalogue
+  brands and retailer links, and styling-guidance-not-advice.
+  Signup now requires the consent checkbox + an 18+ confirmation;
+  `register` refuses without either and records the acceptance in
+  `profiles.consent_at`. The public landing page's stale FAQ /
+  llms.txt copy was corrected the same day (scan = real Gemini
+  vision when keyed, weather = live Open-Meteo; catalogue prices
+  carry their November 2026 check date) — that page is a separate
+  artifact (`wearwise-landing-page`) and needs its own republish
+  for the corrected copy to go live.
+- Email verification at registration (2026-12-03, audit H4/H1,
+  migration 0015): `register` no longer returns a session. It
+  creates the account with `profiles.email_verified = 0`, seeds the
+  wardrobe, mints a 6-digit code into `email_verifications` (same
+  machinery as password reset — SHA-256 hash only, 10-minute
+  expiry, single-use, 60-second resend floor) and emails it through
+  the same `deliverCodeEmail` channel reset uses (agent Gmail on
+  the hosted app, Resend on standalone when configured). `login`
+  refuses an unverified account with the generic credential failure
+  (correct password or not — nothing reveals the account exists);
+  `verifyEmail` redeems the code, sets `email_verified = 1` and
+  issues the first session; `resendVerificationCode` is generic
+  for every input. Duplicate emails get the identical `{ok:true}`:
+  a verified (or demo/Google) account is left untouched, while an
+  unverified password account is treated as the same person
+  restarting signup (name/password/consent refreshed, fresh code).
+  A racing duplicate insert that hits the email unique constraint
+  lands on the same generic response. Registration is throttled in
+  `register_attempts`: per email (`reg:<email>`, 5 in 15 minutes →
+  15-minute lock) and through a server-wide bucket (`reg:global`,
+  cap 50) — the action runtime exposes no client IP to actions, so
+  the brief's per-IP dimension is enforced as this global cap
+  alongside the per-email lock. Verification-code entries throttle
+  per email (`verify:<email>`, same 5/15 rule). Existing accounts
+  are unaffected (`email_verified` defaults to 1 in the migration;
+  Google sign-ins are verified by Google, and a Google link also
+  verifies a still-unverified password account). The demo account
+  never goes through verification.
+- Next-tier auth & abuse fixes (2026-12-03, migration 0016 —
+  hacker + lawyer audit H2/H3/H9):
+  - **Reset-request throttling (H2).** `requestPasswordReset` mints
+    at most 5 codes per email per rolling hour (counter
+    `resetreq:<email>` in `app_settings`), and while a code for the
+    email is still live it is never re-minted or re-emailed — the
+    request returns the same generic success and sends nothing, so
+    reset requests can no longer email-bomb an address, kill an
+    in-flight code, or spawn an agent Gmail task per request. The
+    redeem-side lockout and generic errors are unchanged. The
+    brief's per-IP dimension is, as with registration, not directly
+    available (no client IP reaches actions); the per-email cap is
+    the enforceable dimension and is what an email-bombing attack
+    actually needs.
+  - **Google callback lockout split per state (H3).** Callback
+    failures no longer count against one shared bucket. Each
+    callback's failures count against a bucket keyed by the hash of
+    the state it presented (`gcb:<state hash prefix>` rows in
+    `login_attempts`): five failures lock only that bucket, and a
+    legitimate user always arrives with a fresh state, so forged
+    callbacks can't lock Google sign-in for everyone. A verified
+    email's own login lockout is still honoured after verification.
+    `startGoogleAuth` (unauthenticated) is throttled server-wide:
+    at most 30 flow starts per rolling hour (counter
+    `googleauth:starts`) — the same server-wide-window workaround
+    registration uses, since no client IP is exposed. State/nonce/
+    token verification behaviour is unchanged.
+  - **Password change, sign out everywhere, Google delete code
+    (H9).** `changePassword` requires the current password (wrong
+    entries count toward the per-email login lockout), replaces the
+    PBKDF2 hash, and revokes every OTHER session — the caller's
+    session survives. `signOutEverywhere` deletes ALL of the
+    account's sessions, the caller's included. Google-only accounts
+    (no password) can no longer delete by typing their email:
+    `requestDeleteAccountCode` emails a fresh 6-digit code (its own
+    `delete_codes` table, migration 0016 — same hashed, 10-minute,
+    single-use rules, so a deletion code can never double as a
+    reset or verification code), and `deleteAccount` requires it,
+    with wrong codes throttled per email (`delcode:<email>`, 5 in
+    15 minutes). Password accounts keep the password confirmation.
+    Profile gained an "Account security" section (change password +
+    sign out everywhere) and the Google code flow in the delete
+    confirmation.
+- Next-tier scan, quota and honesty fixes (2026-12-03 — hacker +
+  lawyer audit H7/H8/H5/M7; no migration — counters reuse
+  `app_settings`):
+  - **Vision budget (H7).** The owner's one global Gemini key
+    serves every account, so `analyzeClothing` and
+    `analyzeOutfitPhoto` share a per-account budget: at most 20
+    vision calls per account per UTC day (`visionday:<userId>:<date>`
+    counter) with a 15-second cooldown between calls
+    (`visionlast:<userId>`). The demo account is capped like any
+    other. A call is counted just before it is made — it is the
+    call itself that spends quota. At the cap (or inside the
+    cooldown) no Gemini call is made: the scan returns its starting
+    guess and Snap & Style its sample/style score, each with the
+    reason stated in `providerNote` ("Daily AI scan limit
+    reached…"), never a silent downgrade.
+  - **Per-account quotas + retention (H8).** Hard caps with clear
+    refusal messages: 500 wardrobe items (`addItem`), 200 saved
+    outfits (`saveOutfit`), 50 runway plans
+    (`generateRunwayPlan`); `startGoogleAuth`'s server-wide cap is
+    under H3 above. Append-only tables are retention-trimmed to
+    each account's newest rows after writes: 200 buy analyses,
+    1,000 feedback rows, 2,000 wear logs (`trimUserRows`). No
+    CAPTCHA and no invite gate were added — registration throttling
+    (0015) is the abuse control there.
+  - **Janitor (H8).** `runJanitor` deletes expired sessions,
+    expired Google OAuth states, expired reset / verification /
+    deletion code rows, throttle rows whose window and lock have
+    both passed, and stale `app_settings` counters (old vision-day
+    keys, expired reset-request / Google-start windows). It runs
+    lazily from `register` / `login` / `demoLogin` / `getSession`
+    via `maybeRunJanitor`, at most once per 10 minutes per server
+    process — no cron — and every delete is idempotent, so racing
+    processes are harmless. Housekeeping failures are swallowed so
+    they can never block an auth action.
+  - **Snap & Style honesty (H5).** The uploaded outfit photo is
+    now sent with the score request (same validated photo shape as
+    the clothing scan; downscaled in the browser first). When a
+    Gemini key is configured, `geminiOutfitScore` reads the photo
+    itself and the breakdown + analysis describe the photographed
+    outfit (`source: "vision"`). With no photo, no key, a capped
+    budget or a failed vision call, the result is the sample/style
+    score for a look assembled from the user's wardrobe
+    (`source: "sample"`) and `providerNote` says so plainly. The
+    UI badges every result with which path produced it; no copy
+    claims a photo was analysed when it wasn't. The photo is never
+    stored by this action.
+  - **Trademark / affiliate disclaimer + price dates (M7).** The
+    Terms of Service carry a "Brands, prices and retailer links"
+    section: brand and product names are trademarks of their
+    owners, Vesh is not affiliated with or endorsed by them,
+    purchases are with the retailer, and the catalogue links are
+    plain links — no affiliate code, no commission. Catalogue
+    price surfaces (landing brands section, Buy-or-Skip intro,
+    Smart Shop intro) state that prices were checked in
+    November 2026 and that the retailer's live price may differ.
 
 ## Performance (§30)
 

@@ -33,7 +33,9 @@ SQLite via Drizzle — profiles · wardrobe_items · saved_outfits ·
 External: Meta Catalog (build-time snapshot for the real branded
    seed/catalogue) · Open-Meteo live weather (runtime, cached
    30 min) · Google Gemini vision (runtime, only when the user has
-   saved a key) · Gmail via the user's agent (password-reset codes)
+   saved a key) · Gmail via the user's agent (password-reset codes
+   on the hosted app) · Resend (password-reset codes on standalone
+   deploys, only when a key is configured in Email Settings)
 ```
 
 ## Vesh Technical Health
@@ -61,7 +63,7 @@ Startup Readiness:       6/10
 | Smart Shopping | ALGORITHMIC INTELLIGENCE over a real catalogue snapshot |
 | Ask Vesh | ALGORITHMIC INTELLIGENCE (intent router over the real engines) |
 | Clothing scan | REAL VISION when a Gemini key is configured (2026-12-02) — Gemini reads the photo's category/colour/pattern/material/style/season, result labelled "Detected by Gemini vision", still fully editable. Without a key: MOCK AI starting guess as before, except the colour (and pattern, where supported) is MEASURED from the photo's actual pixels in the browser (dominant-colour statistics, centre-weighted) — real pixel measurement, not vision AI; the rest still comes from the filename/sample fallback. No key exists yet, so the live vision call is wired + the key check verified against Google, but the first real detection is unverified |
-| Snap & Style | MOCK AI — scores anchored on owned items (labelled) |
+| Snap & Style | REAL VISION when a Gemini key is configured (2026-12-03, audit H5) — the uploaded photo itself is sent to Gemini and scored; otherwise MOCK AI sample/style score for a wardrobe look, labelled as such in every result (never presented as a photo read) |
 | Weather reading | LIVE DATA (2026-12-02) — real Open-Meteo current conditions + 8-day forecast for Pune, cached 30 min server-side, labelled "Live weather — Open-Meteo" with its fetch time; the old demo reading survives only as a labelled fallback when the live call fails |
 | Real LLM / embeddings | INCOMPLETE by design — provider seams exist (`ai/providers.ts`), Tier 4. Vision is no longer in this row: it landed key-gated via Gemini (above) |
 
@@ -75,9 +77,12 @@ Duplicates, What-If, Smart Shop, Packing, Repeat Radar, 7 Ways,
 Dead Stock, Tomorrow Plan, Colour Season, Intelligence hub,
 Export/Delete/Reset.
 PARTIAL: Scan (real vision only once a Gemini key is saved — none
-is yet), Snap & Style (mock), Onboarding (checklist in Intelligence
-hub, not a first-run wizard).
-MOCK (labelled): Snap & Style, scan-without-a-key, weather fallback.
+is yet), Snap & Style (real vision only once a Gemini key is
+saved — none is yet; the sample/style fallback is labelled),
+Onboarding (checklist in Intelligence hub, not a first-run
+wizard).
+MOCK (labelled): Snap & Style without a key, scan-without-a-key,
+weather fallback.
 BROKEN: none found. MISSING: clear-AI-memory — **added in this
 audit pass**. Production auth — **added 2026-11-16** (issue 1).
 Password reset + true account deletion — **added 2026-12-02**
@@ -259,6 +264,47 @@ OAuth client is created, its credentials saved in the app, the
 app's page address (e.g. https://vesh.in/ on the standalone site)
 registered as the authorized redirect URI, and a real Google
 account has signed in end to end.
+
+**Resend email for standalone password reset — added 2026-12-03
+(post-audit feature pass, not a ranked issue).** On the hosted app
+the reset code is emailed by the user's agent through Gmail; a
+standalone server (the Render deploy) has no agent, so the code
+was minted and recorded as "no-email-channel" and nothing was
+mailed. `requestPasswordReset` now branches on where it runs: the
+agent path is first and unchanged when an agent is present; when
+there is none, the code is sent via Resend (a plain `fetch` POST
+to `https://api.resend.com/emails`, no new dependency) if Email
+Settings are configured, and the row keeps recording
+"no-email-channel" when they aren't. The outcome is written to the
+`password_resets.delivery` field — `resend:<message id>` on
+success, `resend-failed` on failure — and never leaks into the
+response, which stays the same generic success for real, unknown
+and demo emails. Credentials live in `app_settings` (migration
+0013's table; no new migration) via Profile → Email Settings
+(`getEmailSettings` / `saveEmailSettings` /
+`removeEmailSettings`): a sending-only API key + From address,
+stored server-side only, the key never returned by any action. A
+newly pasted key is verified against Resend before it is stored,
+via an intentionally empty POST to the send endpoint — Resend
+authenticates before validating, so a live sending key answers
+422 while a bogus one answers 401 "API key is invalid" (both
+confirmed against the real API). Verified in the sandbox:
+unconfigured state reported honestly; a bogus key refused at save
+time by Resend's real 401; no-key and unparseable-From saves
+refused with nothing stored; identical generic
+`requestPasswordReset` responses for a real account, a
+nonexistent email and the demo email; 5 wrong codes refused
+generically, the 6th reset-locked, reset requests still generic
+while locked; register / password login / demo login / logout and
+`deleteAccount`'s per-table report all unchanged. NOT verified:
+live Resend delivery and the standalone branch of
+`requestPasswordReset` itself — this runtime always has an agent,
+so the Gmail path is what runs here, and no Resend account or
+verified domain exists yet. Resend only delivers to real
+recipients from a verified domain, so the end-to-end test
+(request code → email arrives → reset → login) waits on vesh.in
+being bought and verified with Resend and a real key saved in
+Email Settings. Until then, no live delivery is claimed.
 
 ## Low priority issues
 
@@ -503,3 +549,222 @@ browser (browser-side only). `space.json` and `bunfig.toml` are
 still present on the `standalone` branch (inherited from `main`;
 snapshot pushes cannot delete) and need a separate delete for a
 clean standalone tree.
+## Hacker + lawyer audit (2026-12-03) — top 3 findings FIXED
+
+A separate adversarial audit (hacker + Indian-lawyer pass over the
+live app and the GitHub code) returned 2 Critical, 9 High, 8 Medium,
+7 Low. The top 3 were fixed the same day (migration 0015); the rest
+remain open and are NOT addressed by this change.
+
+- **C1 (Critical) — global secrets overwritable by any account:
+  FIXED.** The Gemini / Google OAuth / Resend secrets in
+  `app_settings` are now owned by one account (the first non-demo
+  password account; adopted from existing data, claimed by the
+  first registration on a fresh install; demo can never own). All
+  six save/remove settings actions require owner + password
+  re-confirmation (`requireOwner`); non-owners get configured-state
+  only from the GETs and no forms in Profile. The Google redirect
+  URI is allowlisted to the app's own addresses (vesh.in /
+  localhost). `unlinkGoogle` added (google_sub was set-only).
+  Config changes are recorded in `config_audit_log`, owner-readable.
+  Sandbox-verified end-to-end (demo + ordinary account refused;
+  owner wrong-password refused; owner + bogus Gemini key refused by
+  Google's real check; foreign redirect URI refused; audit log
+  written; unlink works) — details in DATA-PLAN.md.
+- **C2 (Critical) — no Privacy Policy / Terms / consent: FIXED.**
+  Real in-app Privacy Policy (DPDP Act 2023: data + purposes,
+  rights incl. the existing export/delete flows, retention, 18+,
+  processors and what each receives, transfers outside India,
+  grievance officer, Indian law) and Terms pages replaced the
+  footer toasts and are linked from the footer and signup. Signup
+  requires the consent checkbox + 18+ confirmation, enforced
+  server-side and recorded (`profiles.consent_at`). The grievance
+  contact is owner-configurable (`grievance_email`); until set it
+  is a clearly-flagged placeholder — the owner must replace it
+  with a real monitored inbox before public launch. Stale landing
+  copy corrected (real Gemini scan when keyed; live Open-Meteo
+  weather; prices carry their November 2026 check date) in the
+  separate `wearwise-landing-page` artifact's source, which needs
+  its own republish.
+- **H4/H1 (High) — unverified, enumerating, unthrottled register:
+  FIXED.** Registration now emails a 6-digit verification code
+  (reset machinery: hashed, 10-minute, single-use, same delivery
+  channel); the account cannot sign in until verified, and login
+  refuses unverified accounts with the generic credential failure.
+  Duplicate emails return the identical generic success and leave
+  verified accounts untouched. Register is throttled per email
+  (5/15 min) and via a server-wide bucket (the runtime exposes no
+  client IP — the per-IP dimension is that bucket, documented in
+  ARCHITECTURE.md); verification-code entries throttle the same
+  way. Sandbox-verified incl. lockouts and the full
+  register → blocked login → verify → session path.
+- **Still open from that audit** (unchanged by this fix): reset
+  request throttling beyond the existing per-code rules, the shared
+  Google-callback lockout bucket, Snap & Style's photo handling,
+  per-account AI quotas / scan caps, password-change action and
+  session rotation, and the remaining Medium/Low items.
+
+## Hacker + lawyer audit (2026-12-03) — next tier: H2, H3, H9 FIXED
+
+The first half of the audit's next tier — the auth and abuse items —
+was fixed the same day (migration 0016 for the `delete_codes`
+table; the throttles reuse `app_settings` counters and the
+`login_attempts` / `register_attempts` tables).
+
+- **H2 (High) — password-reset requests unthrottled: FIXED.**
+  `requestPasswordReset` now mints at most 5 codes per email per
+  rolling hour, and never re-mints or re-emails while a code for
+  that email is still live; past either rule the response stays the
+  same generic success with nothing minted, emailed or spawned.
+  Sandbox-verified: first request minted (counter 1); two further
+  requests left the stored code hash and counter untouched; after
+  forcing expiry, mints 2–5 landed; the 6th request inside the hour
+  minted nothing (hash + counter unchanged) with the generic
+  response. Redeem side unchanged and re-verified (wrong code
+  generic, correct code redeems, code single-use, login with the
+  new password works).
+- **H3 (High) — one global Google-callback lockout bucket: FIXED.**
+  Callback failures now count per presented state
+  (`gcb:<state hash prefix>` in `login_attempts`); `startGoogleAuth`
+  is throttled to 30 starts per rolling hour server-wide (the
+  runtime exposes no client IP — same documented workaround as
+  registration). Sandbox-verified with a planted sandbox OAuth
+  config: five forged callbacks with one state locked only that
+  state's bucket (6th attempt got the lockout message), while a
+  callback carrying a fresh real state still reached Google's
+  token exchange and failed generically on the bogus code — not
+  locked out; no `google-callback` bucket exists; states remain
+  single-use; starts 29–30 succeeded and the 31st was refused.
+  NOT verified: a full real Google sign-in round-trip (no real
+  OAuth client exists yet — unchanged from before).
+- **H9 (High) — no password change, sessions never revoked,
+  Google delete confirmed by typing the account email: FIXED.**
+  New `changePassword` (current password required, wrong entries
+  count toward the login lockout; revokes all OTHER sessions, the
+  caller's survives) and `signOutEverywhere` (revokes ALL sessions
+  including the caller's), plus a Profile "Account security"
+  section. Google-only accounts now delete only with the fresh
+  6-digit code from the new `requestDeleteAccountCode` (own
+  `delete_codes` table; wrong codes throttle per email). Sandbox-
+  verified: wrong current password refused; correct change →
+  `otherSessionsEnded: 1`, other session dead, current session
+  alive, old password login refused, new password login works;
+  sign-out-everywhere ended both live sessions; Google fixture
+  account — code emailed (delivery recorded), typing the email
+  refused, wrong code refused, planted known code deleted the
+  account with the exact per-table report; password-account
+  `requestDeleteAccountCode` refused (password confirmation
+  instead); password `deleteAccount` wrong-password refusal and
+  full report regression pass.
+- **Regressions re-verified in the same pass**: owner gating
+  (demo `isOwner:false`, `saveVisionKey` refused owner-only),
+  grievance contact (placeholder flagged), email verification
+  (unverified login + wrong code both generic), demo login,
+  password login, live weather (Open-Meteo "live", Pune + 8-day
+  forecast), Google unconfigured state, generic reset responses
+  for unknown and demo emails.
+- **Also in this build, outside this pass's verification scope**:
+  the rest of the next tier landed in the same codebase — Snap &
+  Style now sends the uploaded photo itself to Gemini when a key
+  is configured (H5), the vision budget (20 calls/account/day +
+  cooldown) gates both scan actions (H7), and per-account quotas,
+  retention trims and the lazy janitor are in place (H8). Those
+  were not re-verified in this pass; this pass verified H2, H3,
+  H9 and the regressions listed above. Third-party disclosure
+  wording beyond the Privacy Policy (H6) and the remaining
+  Medium/Low items stay open.
+
+## Hacker + lawyer audit (2026-12-03) — next tier: H5, H7, H8, M7 FIXED
+
+The second half of the audit's next tier — the scan cap, quotas,
+Snap & Style honesty and the disclaimer items — was verified in
+the sandbox in its own pass (the code had landed with the first
+half; this pass verified it end-to-end and finished the docs).
+No migration: the vision counters and windows reuse
+`app_settings`.
+
+- **H7 (High) — the AI scan was unthrottled: FIXED.** Gemini
+  vision calls are capped per account: 20 per UTC day, shared by
+  `analyzeClothing` and `analyzeOutfitPhoto`, with a 15-second
+  cooldown between calls; the shared demo account is capped like
+  any other. At the cap or inside the cooldown no Gemini call is
+  made — the caller gets the starting guess / sample score with
+  the reason in `providerNote` ("Daily AI scan limit reached —
+  each account gets 20 photo reads a day…"). Sandbox-verified on
+  the demo account with a planted (bogus) Gemini key, so the gate
+  itself was what ran: a first keyed scan attempt counted 1
+  against the day budget and set the last-call timestamp; a call
+  inside the cooldown returned the cooldown note and counted
+  nothing; with the day counter at 20, both scan actions returned
+  the daily-limit message and the counter stayed at 20 (no call
+  made, no budget consumed).
+- **H8 (High) — no per-account quotas, expired rows never swept:
+  FIXED.** Hard caps with clear messages — 500 wardrobe items,
+  200 saved outfits, 50 runway plans — plus retention trims
+  (newest 200 buy analyses / 1,000 feedback / 2,000 wear logs per
+  account). Sandbox-verified with fixture rows planted in the
+  sandbox DB copy: at 500 items `addItem` refused with the limit
+  message; at 200 outfits `saveOutfit` refused; at 50 plans
+  `generateRunwayPlan` refused; `analyzePurchase` trimmed
+  analyses 206 → 200 and `recordFeedback` trimmed feedback
+  1,006 → 1,000. The janitor (`runJanitor`, lazily from
+  register / login / demoLogin / getSession, at most once per
+  10 minutes per process, no cron) deletes expired sessions,
+  OAuth states and code rows, stale throttle rows and stale
+  counters. Janitor verification: every delete predicate was
+  exercised against the planted fixtures in a rolled-back SQL
+  simulation of `runJanitor` — expired session / OAuth state /
+  all three code rows deleted, the live session kept; stale
+  login + reset throttle rows deleted, the fresh row kept; the
+  2020 vision-day counter deleted, today's kept — and the
+  wiring (lazy calls at the top of register / login / demoLogin
+  / getSession, 10-minute per-process throttle, failures
+  swallowed) is confirmed in code. NOT observed end-to-end: the
+  sandbox action server's clock advances far slower than real
+  time, so the 10-minute window between the janitor's first run
+  (session start) and its next eligible run could not be crossed
+  inside the verification session; the sweep itself is expected
+  to behave exactly as the simulation shows.
+- **H5 (High) — Snap & Style scored a photo it never received:
+  FIXED.** The client now sends the uploaded photo (browser-
+  downscaled, same validated shape as the clothing scan) with
+  the score request. With a Gemini key configured,
+  `geminiOutfitScore` reads the photo and the breakdown/analysis
+  describe the photographed outfit (`source: "vision"`); in
+  every other case the result is the sample/style score
+  (`source: "sample"`) and `providerNote` says the photo wasn't
+  read. The UI badges each result with its source. Sandbox-
+  verified for the unkeyed and capped paths (photo supplied →
+  `source: "sample"` with the honest note; at the vision cap →
+  sample score with the daily-limit note). A live vision-derived
+  score is NOT verified: no real Gemini key exists yet — with a
+  bogus key the provider call fails and the action falls back to
+  the labelled sample score, which is the verified behaviour;
+  the success path is the same wiring the clothing scan uses.
+- **M7 (Medium) — trademark / affiliate disclaimer + honest
+  prices: FIXED.** The Terms of Service carry a "Brands, prices
+  and retailer links" section: brand/product names are
+  trademarks of their owners, no affiliation or endorsement,
+  purchases are with the retailer, and catalogue links are plain
+  links — no affiliate code, no commission. Catalogue price
+  surfaces (landing brands section, Buy-or-Skip and Smart Shop
+  intros, and the Terms themselves) state prices were checked
+  in November 2026. The separate landing-page artifact's FAQ
+  (visible + JSON-LD) and llms.txt corrections were confirmed in
+  its source in this pass; that page still needs its own
+  republish to go live.
+- **Regressions re-verified in the same pass**: owner gating
+  (demo `saveVisionKey` refused owner-only), email verification
+  (register → unverified login generic → code recovered from the
+  sandbox hash → `verifyEmail` issued a session → login works),
+  H2 (second reset request left the live code hash and the
+  request counter untouched; wrong code generic, correct code
+  redeemed, login with the reset password works), H9
+  (`changePassword` wrong-current refused, correct change →
+  old password refused, new password works; `signOutEverywhere`
+  ended 2 sessions and the token died), demo login, password
+  login, live weather (Open-Meteo "live", Pune 30°C + 8-day
+  forecast), Google unconfigured state (`configured:false`,
+  `startGoogleAuth` not-set-up message), `deleteAccount`
+  wrong-password refusal and the exact per-table report
+  (24 wardrobe items, 5 wear logs, 1 session ended).

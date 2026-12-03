@@ -25,4 +25,4 @@ bun run start       # runs migrations, serves on http://localhost:3000
 Data lives in `data/` (created on first start; git-ignored):
 `data/vesh.db` (SQLite, migrations in `drizzle/`) and
 `data/photos/` (uploaded wardrobe photos). Override the location with
-`WEARWISE_DATA_DIR`. Back up `data/` — it holds every account and photo.
+`VESH_DATA_DIR`. Back up `data/` — it holds every account and photo.

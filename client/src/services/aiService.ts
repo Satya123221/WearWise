@@ -40,9 +40,12 @@ export const aiService = {
     return api.stylistAsk({ userId, prompt, seed });
   },
 
-  /** analyzeOutfit — Snap & Style scoring of a photographed look. */
-  async analyzeOutfitPhoto(userId: number, hint: string, sampleIndex: number) {
-    return api.analyzeOutfitPhoto({ userId, hint, sampleIndex });
+  /** analyzeOutfit — Snap & Style scoring. With a photo, the server
+      sends it to Gemini vision when a key is configured and the
+      score reads the photo (source "vision"); otherwise the result
+      is the honestly-labelled sample/style score (source "sample"). */
+  async analyzeOutfitPhoto(userId: number, hint: string, sampleIndex: number, photo?: { dataBase64: string; mimeType: string } | null) {
+    return api.analyzeOutfitPhoto({ userId, hint, sampleIndex, photo: photo ?? null });
   },
 
   async analyzePurchase(
@@ -308,11 +311,31 @@ export const aiService = {
     return api.deleteMyData({ userId });
   },
 
-  /** True account deletion (AUDIT issue 12): password-confirmed,
-      permanent — profile, sessions and every data table. Returns the
-      server's per-table deletion report. */
-  async deleteAccount(userId: number, password: string) {
-    return api.deleteAccount({ userId, password });
+  /** True account deletion (AUDIT issue 12): confirmed, permanent —
+      profile, sessions and every data table. Password accounts
+      confirm with their password; Google-only accounts pass the
+      emailed deletion code instead (audit H9). Returns the server's
+      per-table deletion report. */
+  async deleteAccount(userId: number, password: string, code?: string) {
+    return api.deleteAccount({ userId, password, ...(code ? { code } : {}) });
+  },
+
+  /** Change password (audit H9): verifies the current password,
+      rotates the credential and revokes every other session. */
+  async changePassword(userId: number, currentPassword: string, newPassword: string) {
+    return api.changePassword({ userId, currentPassword, newPassword });
+  },
+
+  /** Sign out everywhere (audit H9): revokes ALL of the account's
+      sessions, this one included — the caller must log in again. */
+  async signOutEverywhere(userId: number) {
+    return api.signOutEverywhere({ userId });
+  },
+
+  /** Google-only account deletion, step 1 (audit H9): emails the
+      6-digit deletion-confirmation code to the account address. */
+  async requestDeleteAccountCode(userId: number) {
+    return api.requestDeleteAccountCode({ userId });
   },
 
   /** AI Scan settings: whether a Gemini key is configured (the key
@@ -321,12 +344,14 @@ export const aiService = {
     return api.getVisionSettings({ userId });
   },
 
-  async saveVisionKey(userId: number, apiKey: string) {
-    return api.saveVisionKey({ userId, apiKey });
+  /** Owner-only since the C1 lockdown: saving a global secret needs
+      the app owner's account password as re-confirmation. */
+  async saveVisionKey(userId: number, apiKey: string, password: string) {
+    return api.saveVisionKey({ userId, apiKey, password });
   },
 
-  async removeVisionKey(userId: number) {
-    return api.removeVisionKey({ userId });
+  async removeVisionKey(userId: number, password: string) {
+    return api.removeVisionKey({ userId, password });
   },
 
   /** Google Sign-In settings: configuration state only — the client
@@ -337,12 +362,51 @@ export const aiService = {
     return api.getGoogleSettings({ userId });
   },
 
-  async saveGoogleSettings(userId: number, input: { clientId: string; clientSecret?: string; redirectUri: string }) {
+  async saveGoogleSettings(userId: number, input: { clientId: string; clientSecret?: string; redirectUri: string; password: string }) {
     return api.saveGoogleSettings({ userId, ...input });
   },
 
-  async removeGoogleSettings(userId: number) {
-    return api.removeGoogleSettings({ userId });
+  async removeGoogleSettings(userId: number, password: string) {
+    return api.removeGoogleSettings({ userId, password });
+  },
+
+  /** Email settings: configuration state only — the From address
+      may be shown; the Resend API key is server-side only and never
+      comes back (only whether one is saved). */
+  async getEmailSettings(userId: number) {
+    return api.getEmailSettings({ userId });
+  },
+
+  async saveEmailSettings(userId: number, input: { apiKey?: string; fromAddress: string; password: string }) {
+    return api.saveEmailSettings({ userId, ...input });
+  },
+
+  async removeEmailSettings(userId: number, password: string) {
+    return api.removeEmailSettings({ userId, password });
+  },
+
+  /** Unlink Google from this account (per-account, not a global
+      setting): clears the Google link so "Continue with Google" no
+      longer signs into this account. */
+  async unlinkGoogle(userId: number) {
+    return api.unlinkGoogle({ userId });
+  },
+
+  /** Whether the signed-in account is the app owner — gates the
+      global-settings forms and the owner section in Profile. */
+  async getOwnerStatus(userId: number) {
+    return api.getOwnerStatus({ userId });
+  },
+
+  /** Owner-only: the global-config change log (who/when/what). */
+  async getConfigAuditLog(userId: number) {
+    return api.getConfigAuditLog({ userId });
+  },
+
+  /** Owner-only: set the grievance contact email shown on the
+      Privacy Policy page (password re-confirmed, audit-logged). */
+  async saveGrievanceContact(userId: number, email: string, password: string) {
+    return api.saveGrievanceContact({ userId, email, password });
   },
 
   /** Demo Mode (§20): restore the original demo wardrobe + history. */

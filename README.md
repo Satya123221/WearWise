@@ -42,7 +42,7 @@ and restarts the server on file changes.
 
 Data lives in `data/` (created on first start; git-ignored):
 `data/vesh.db` is the SQLite database, `data/photos/` holds uploaded
-wardrobe photos. Override with `WEARWISE_DATA_DIR`, and the port with
+wardrobe photos. Override with `VESH_DATA_DIR`, and the port with
 `PORT` (default 3000). No environment variables or API keys are required
 (see `.env.example`).
 
@@ -110,7 +110,7 @@ derived from the wardrobe rows, never stored as frozen counters.
 | Clothing scan (Add Clothing) | Real Gemini vision read when a key is saved in Profile → AI Scan Settings; otherwise the honest editable "starting guess" (pixel colour + filename), no fake confidence |
 | Style DNA | Deterministic derivation from wardrobe + feedback |
 | Outfit engine (5-factor scoring) | Deterministic, feedback-aware |
-| Snap & Style | Mock AI scoring anchored on owned items |
+| Snap & Style | Real Gemini vision score of the uploaded photo when a key is saved (same settings as the clothing scan); otherwise an honestly labelled sample/style score for a look from the wardrobe |
 | Buy / Skip, Duplicate Detector, What If | Deterministic over wardrobe rows |
 | Gap analysis, insights, analytics | Deterministic derivation |
 | Weather Stylist | Live Open-Meteo weather for Pune (current + 8-day forecast); the old demo reading remains only as a labelled fallback |
@@ -123,8 +123,9 @@ derived from the wardrobe rows, never stored as frozen counters.
 ## Future integration points (Tier 4)
 
 - **Computer vision / CLIP / YOLO** → Gemini vision landed behind
-  `analyzeClothing` (2026-12-02, key-gated); Snap & Style scoring is
-  still the mock seam
+  `analyzeClothing` (2026-12-02, key-gated) and behind Snap &
+  Style's photo score (2026-12-03, audit H5 — same key, same
+  per-account daily budget)
 - **LLM** → Ask Vesh's intent router is the seam
 - **Weather API** → landed 2026-12-02: Open-Meteo live weather behind
   `weatherService` / `getWeatherOutfit`
@@ -169,6 +170,91 @@ derived from the wardrobe rows, never stored as frozen counters.
   screen honestly shows "Google sign-in isn't set up yet" — the flow
   and every refusal path are built and sandbox-verified, but no real
   Google sign-in has been exercised.
+- **Password-reset email on standalone deploys** (2026-12-03): on
+  this hosted app, reset codes are emailed by the user's agent
+  through Gmail. A standalone server (the Render deploy) has no
+  agent, so there the code is sent through [Resend](https://resend.com)
+  (free tier) when a sending-only API key + From address are saved
+  under Profile → Email Settings — the key is verified against
+  Resend at save time, stored server-side only and never returned.
+  With no key configured, the reset row honestly records
+  `no-email-channel` and nothing is mailed; the requester always
+  sees the same generic response either way. It is **not live
+  yet**: no Resend account or verified domain exists, and Resend
+  only delivers to real recipients from a verified domain — the
+  end-to-end test waits on `vesh.in` being bought and verified
+  with Resend.
+- **Owner-locked secrets, Privacy/Terms, email verification**
+  (2026-12-03, hacker + lawyer audit C1/C2/H4 — migration 0015):
+  the app's global provider keys (Gemini, Google OAuth, Resend)
+  belong to one **owner account** — the first non-demo password
+  account on the server. Only the owner can change them, and only
+  with their account password re-entered; everyone else (including
+  the demo account) sees configured/not-configured state only. The
+  Google redirect URI is allowlisted to the app's own addresses,
+  Google can be unlinked per account, and every config change is
+  written to an owner-readable audit log. The app now has real
+  **Privacy Policy** and **Terms of Service** pages (footer +
+  signup links) written for India's DPDP Act 2023, with a
+  grievance-officer contact the owner sets in Profile — until
+  then it is a clearly-flagged placeholder address
+  (`grievance@vesh.in`) that the owner must replace with a real
+  monitored inbox. Signup requires agreeing to both pages plus an
+  18+ confirmation, and new accounts must enter an emailed
+  6-digit verification code (same channel as password reset)
+  before they can sign in; duplicate emails and unverified logins
+  get generic responses, and registration is rate-limited. See
+  **ARCHITECTURE.md** and **DATA-PLAN.md** for the full design
+  and the sandbox verification record, including the named limits
+  (emailed-code delivery itself needs a real inbox / verified
+  domain to observe).
+- **Next-tier auth & abuse fixes** (2026-12-03, hacker + lawyer
+  audit H2/H3/H9 — migration 0016): password-reset **requests**
+  are throttled (at most 5 codes minted per email per hour, and a
+  still-live code is never re-minted or re-emailed — further
+  requests return the same generic success and send nothing).
+  Google sign-in failures now count **per sign-in attempt's
+  state**, not in one shared bucket, so forged callbacks can't
+  lock Google sign-in for everyone, and starting the Google flow
+  is capped server-wide (30/hour; the runtime exposes no client
+  IP, so per-IP limits are enforced as per-email / server-wide
+  windows — documented in **ARCHITECTURE.md**). Profile gained
+  **Change password** (current password required; every other
+  session is signed out) and **Sign out everywhere** (ends all
+  sessions, this one included). Google-only accounts now confirm
+  account deletion with a fresh **6-digit code emailed to the
+  account address** instead of typing the email; password
+  accounts keep the password confirmation. All sandbox-verified —
+  see **AUDIT.md** / **DATA-PLAN.md** for the record and the
+  named limits (a real Google round-trip still needs a real
+  OAuth client; emailed-code delivery is recorded, not observed).
+- **Next-tier scan, quota and honesty fixes** (2026-12-03, hacker
+  + lawyer audit H7/H8/H5/M7 — no migration): the Gemini vision
+  scan is now **capped per account** — 20 photo reads a day,
+  shared between the clothing scan and Snap & Style, with a short
+  cooldown between calls, the shared demo account included; at
+  the cap the app says so plainly and falls back to the labelled
+  starting guess / sample score instead of spending the owner's
+  key. **Per-account quotas** now bound storage (500 wardrobe
+  pieces, 200 saved outfits, 50 runway plans, with retention
+  trims keeping each account's newest 200 buy analyses / 1,000
+  feedback rows / 2,000 wear logs), and a **janitor** that runs
+  lazily from the auth actions (no cron) sweeps expired sessions,
+  OAuth states, code rows and stale throttle counters. **Snap &
+  Style is honest now**: the uploaded photo is actually sent with
+  the score request — with a Gemini key configured, Gemini vision
+  scores the photographed outfit; otherwise the result is
+  labelled a sample/style score from the wardrobe, and no copy
+  claims the photo was read when it wasn't. The **Terms** gained
+  the trademark / affiliate disclaimer (brand names are their
+  owners' trademarks; catalogue links are plain links, no
+  affiliate code or commission), and catalogue prices state
+  their November 2026 check date where prices are shown.
+  Sandbox-verified — see **AUDIT.md** / **DATA-PLAN.md** for the
+  record and the named limits (a live Gemini detection still
+  needs a real key saved by the owner; the budget, quota and
+  janitor machinery is verified with a planted sandbox key and
+  fixture rows).
 
 ---
 
@@ -179,7 +265,8 @@ uploaded clothes photos, the six new Unique Edge features —
 Swap & Lend Circle, Wash & Care Coach, Event Runway Planner, Style
 Time Machine, No-Buy Challenge and Rewear Impact Score — the
 2026-11-30 upload upgrade, the 2026-12-02 live weather, real AI
-scan and finished auth, and the 2026-12-02 Google sign-in), in one
+scan and finished auth, and the 2026-12-02 Google sign-in, and the 2026-12-03
+Resend email sender for standalone password reset), in one
 `vesh/` folder. To put it on GitHub:
 
 1. Unzip it, then go to <https://github.com/new> and create an empty
@@ -262,11 +349,13 @@ bun run start       # migrations, then serves on http://localhost:3000
   for existing rows, 0013 adds password-reset, reset-attempt and
   app-settings tables, 0014 adds the Google `google_sub` link and
   the `google_oauth_states` table).
-- No environment variables are needed (see `.env.example`); the two
+- No environment variables are needed (see `.env.example`); the three
   optional keys — a Google Gemini API key for the real vision scan
-  (Profile → AI Scan Settings) and the Google OAuth client ID +
+  (Profile → AI Scan Settings), the Google OAuth client ID +
   secret behind "Continue with Google" (Profile → Google Sign-In
-  Settings) — are saved in the app, never as env vars.
+  Settings), and the Resend API key + From address for standalone
+  password-reset email (Profile → Email Settings) — are saved in
+  the app, never as env vars.
 
 Note: this standalone build replaced the Muse hosting SDK with its own
 runtime — the client talks to the server over plain `fetch` POSTs to
