@@ -1676,6 +1676,116 @@ async function getGoogleOAuthConfig(db: Db): Promise<GoogleOAuthConfig | null> {
   return { clientId, clientSecret, redirectUri };
 }
 
+/* ------------------------------------------------------------------ */
+/* Password-reset email on a standalone server — Resend                */
+/*                                                                     */
+/* On the hosted app the reset code is emailed by the user's own       */
+/* agent through Gmail (see requestPasswordReset). A standalone        */
+/* server (the Render deploy) has no agent, so there the code is       */
+/* sent through Resend instead: a plain fetch to the Resend API,       */
+/* the same no-dependency pattern as Open-Meteo and Google above.      */
+/* Credentials live in app_settings via Profile → Email Settings: a    */
+/* sending-only API key (never returned by any action) and the From    */
+/* address. Resend only delivers to real recipients from a domain      */
+/* verified in the Resend account — until vesh.in is bought and        */
+/* verified there, sends from it fail and the failure is recorded      */
+/* on the reset row, never shown to the requester.                     */
+/* ------------------------------------------------------------------ */
+
+const RESEND_API_KEY_SETTING = "resend_api_key";
+const RESEND_FROM_SETTING = "resend_from_address";
+const RESEND_EMAILS_URL = "https://api.resend.com/emails";
+
+/* Accepts "Vesh <hello@vesh.in>" or a bare "hello@vesh.in" and
+   returns the normalised value to store, or null when the address
+   doesn't parse — a From address Resend can't use must never be
+   saved as if it worked. */
+function parseFromAddress(raw: string): string | null {
+  const value = raw.trim();
+  const angled = /^([^<>]{1,80})<([^<>]+)>$/.exec(value);
+  const email = (angled ? angled[2] : value)?.trim() ?? "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  const display = angled ? (angled[1]?.trim() ?? "") : "";
+  return display ? `${display} <${email}>` : email;
+}
+
+/* Save-time key check, mirroring saveVisionKey's verify-before-store:
+   POST an intentionally empty payload to the send endpoint. Resend
+   authenticates the key BEFORE validating the payload, so a live
+   sending key answers 422 (payload refused, nothing sent — verified
+   against the real API: a bogus key answers 401 "API key is invalid"
+   even for an empty body, and some Resend errors carry that same
+   message on a 400, which is why the body is checked too). A
+   sending-only key is exactly the kind this probe works for — it may
+   call POST /emails even though it can't read account data. */
+async function probeResendKey(apiKey: string): Promise<"ok" | "invalid" | "unreachable" | "unexpected"> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8_000);
+  try {
+    const res = await fetch(RESEND_EMAILS_URL, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (res.status === 401 || res.status === 403) return "invalid";
+    if (res.status === 422 || res.status === 400) {
+      const body = await res.text().catch(() => "");
+      return body.includes("API key is invalid") ? "invalid" : "ok";
+    }
+    return "unexpected";
+  } catch {
+    return "unreachable";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* Sends one reset code through Resend and returns the value to
+   record on the password_resets row's delivery field: the Resend
+   message id on success ("resend:<id>"), "resend-failed" on any
+   failure, and "no-email-channel" when Email Settings aren't
+   configured at all — the honest standalone state where the code
+   exists but nothing can mail it. The caller never exposes any of
+   this to the requester. */
+async function sendResetCodeViaResend(db: Db, to: string, name: string, code: string): Promise<string> {
+  const apiKey = await getSetting(db, RESEND_API_KEY_SETTING);
+  const from = await getSetting(db, RESEND_FROM_SETTING);
+  if (!apiKey || !from) return "no-email-channel";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10_000);
+  try {
+    const res = await fetch(RESEND_EMAILS_URL, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from,
+        to: [to],
+        subject: "Your WearWise password reset code",
+        text: [
+          `Hi ${name},`,
+          "",
+          `Your WearWise password reset code is: ${code}`,
+          "",
+          "Enter this code in the WearWise app within 10 minutes to set a new password. The code works once.",
+          "",
+          "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
+          "",
+          "— WearWise",
+        ].join("\n"),
+      }),
+    });
+    if (res.status !== 200) return "resend-failed";
+    const data = (await res.json().catch(() => null)) as { id?: unknown } | null;
+    return typeof data?.id === "string" && data.id ? `resend:${data.id}` : "resend-failed";
+  } catch {
+    return "resend-failed";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* Signs a user in from a VERIFIED Google identity (email + name +
    subject id out of an ID token Google itself validated). Shared by
    the real callback and nothing else — there is no path into this
@@ -2276,8 +2386,85 @@ export const Actions = {
     },
   }),
 
+  getEmailSettings: defineAction({
+    description: "Email settings: reports whether password-reset email via Resend is configured, plus the saved From address (safe to show — it's the public sender address). The Resend API key is never returned — only whether one is saved.",
+    request: z.object({ ...authFields }),
+    response: z.object({
+      configured: z.boolean(),
+      fromAddress: z.string(),
+      keyConfigured: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const fromAddress = (await getSetting(db, RESEND_FROM_SETTING)) ?? "";
+      const key = await getSetting(db, RESEND_API_KEY_SETTING);
+      return {
+        configured: Boolean(fromAddress && key),
+        fromAddress, keyConfigured: Boolean(key),
+      };
+    },
+  }),
+
+  saveEmailSettings: defineAction({
+    description: "Email settings: saves the Resend API key and From address server-side (app_settings) for password-reset email on a standalone server. A newly pasted key is verified against Resend before it is stored — a rejected key is not saved; re-saving with the key left blank keeps the key already stored. The key is never returned by any action.",
+    request: z.object({
+      ...authFields,
+      apiKey: z.string().max(200).optional(),
+      fromAddress: z.string().min(3).max(320),
+    }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const from = parseFromAddress(args.fromAddress);
+      if (!from) {
+        throw new Error("That From address doesn't parse — use the form Vesh <hello@vesh.in> or a bare address. Nothing was saved.");
+      }
+      const newKey = args.apiKey?.trim() ?? "";
+      const existingKey = await getSetting(db, RESEND_API_KEY_SETTING);
+      if (!newKey && !existingKey) {
+        throw new Error("Paste the Resend API key too — reset emails can't be sent without it. It's stored only on the server and never shown again.");
+      }
+      if (newKey) {
+        /* Verify before storing, like the Gemini key: Resend
+           authenticates the key before it validates the (empty)
+           probe payload, so a live sending key is distinguishable
+           from a bogus one without sending any email. */
+        const verdict = await probeResendKey(newKey);
+        if (verdict === "invalid") {
+          throw new Error("Resend rejected that API key — check you copied the whole key and try again. Nothing was saved.");
+        }
+        if (verdict === "unreachable") {
+          throw new Error("Couldn't reach Resend to check that key — check your connection and try again. Nothing was saved.");
+        }
+        if (verdict === "unexpected") {
+          throw new Error("Resend answered in an unexpected way while checking that key — nothing was saved. Try again in a moment.");
+        }
+        await setSetting(db, RESEND_API_KEY_SETTING, newKey);
+      }
+      await setSetting(db, RESEND_FROM_SETTING, from);
+      ctx.invalidateQueries();
+      return { ok: true, configured: true };
+    },
+  }),
+
+  removeEmailSettings: defineAction({
+    description: "Email settings: removes the stored Resend API key and From address. On a standalone server, password-reset codes then record “no-email-channel” again (the hosted app's agent-Gmail path is unaffected).",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+      await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, RESEND_API_KEY_SETTING));
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, RESEND_FROM_SETTING));
+      ctx.invalidateQueries();
+      return { ok: true, configured: false };
+    },
+  }),
+
   requestPasswordReset: defineAction({
-    description: "Password reset, step 1: if a password account exists for the email, generates a 6-digit reset code (only its SHA-256 hash is stored; it expires in 10 minutes and works once) and asks the user's agent to email it to the account's registered address via Gmail. The response is always the same generic success, so it never reveals whether an account exists.",
+    description: "Password reset, step 1: if a password account exists for the email, generates a 6-digit reset code (only its SHA-256 hash is stored; it expires in 10 minutes and works once) and emails it — through the user's agent via Gmail on the hosted app, or through Resend on a standalone server when Email Settings are configured (otherwise the row honestly records “no-email-channel”). The response is always the same generic success, so it never reveals whether an account exists.",
     request: z.object({ email: z.string().email().max(120) }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -2316,36 +2503,46 @@ export const Actions = {
             target: schema.passwordResets.email,
             set: { codeHash, expiresAt, createdAt, delivery: "queued" },
           });
-          /* The email itself is sent by the user's own agent through
-             the connected Gmail account (the declared send channel);
-             the action only queues it. Delivery status is recorded on
-             the row for honest reporting, never exposed in the
-             response — a failed send looks exactly like a sent one. */
-          let delivery = "task-failed";
-          try {
-            const task = await ctx.agent.spawnTask(
-              [
-                "Send ONE password-reset email for the WearWise wardrobe app, then stop.",
-                "Use the Gmail connector (users.messages.send) to send an email from the user's connected Gmail account with exactly this content:",
-                "",
-                `To: ${email}`,
-                "Subject: Your WearWise password reset code",
-                "Body:",
-                `Hi ${profile.name},`,
-                "",
-                `Your WearWise password reset code is: ${code}`,
-                "",
-                "Enter this code in the WearWise app within 10 minutes to set a new password. The code works once.",
-                "",
-                "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
-                "",
-                "— WearWise",
-                "",
-                "Do not send any other email, do not change anything else, and do not repeat the code anywhere else.",
-              ].join("\n"),
-            );
-            delivery = task && task.ok === false ? "task-failed" : "task-started";
-          } catch { delivery = "task-failed"; }
+          /* How the email is sent depends on where this server runs.
+             Hosted app: the user's own agent sends it through the
+             connected Gmail account (the declared send channel); the
+             action only queues it. Standalone server (no agent —
+             e.g. the Render deploy): the code goes out through
+             Resend when Email Settings are configured, and records
+             "no-email-channel" when they aren't. Either way the
+             delivery status is recorded on the row for honest
+             reporting, never exposed in the response — a failed
+             send looks exactly like a sent one. */
+          let delivery: string;
+          if (typeof ctx.agent?.spawnTask === "function") {
+            delivery = "task-failed";
+            try {
+              const task = await ctx.agent.spawnTask(
+                [
+                  "Send ONE password-reset email for the WearWise wardrobe app, then stop.",
+                  "Use the Gmail connector (users.messages.send) to send an email from the user's connected Gmail account with exactly this content:",
+                  "",
+                  `To: ${email}`,
+                  "Subject: Your WearWise password reset code",
+                  "Body:",
+                  `Hi ${profile.name},`,
+                  "",
+                  `Your WearWise password reset code is: ${code}`,
+                  "",
+                  "Enter this code in the WearWise app within 10 minutes to set a new password. The code works once.",
+                  "",
+                  "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
+                  "",
+                  "— WearWise",
+                  "",
+                  "Do not send any other email, do not change anything else, and do not repeat the code anywhere else.",
+                ].join("\n"),
+              );
+              delivery = task && task.ok === false ? "task-failed" : "task-started";
+            } catch { delivery = "task-failed"; }
+          } else {
+            delivery = await sendResetCodeViaResend(db, email, profile.name, code);
+          }
           await db.update(schema.passwordResets).set({ delivery })
             .where(eq(schema.passwordResets.email, email));
         }

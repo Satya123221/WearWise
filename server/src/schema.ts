@@ -61,8 +61,11 @@ export const loginAttempts = sqliteTable("login_attempts", {
    code exists only in the email the user's agent sends via Gmail and
    in the request that redeems it. Codes expire after 10 minutes and
    are deleted on use (single-use). `delivery` records how the send
-   was queued ("task-started" / "task-failed") for honest reporting;
-   the request action's response never reveals any of this. */
+   went ("task-started" / "task-failed" when the agent-Gmail path
+   sent it, "resend:<message id>" / "resend-failed" when the
+   standalone Resend path did, "no-email-channel" when no sender
+   was available at all) for honest reporting; the request action's
+   response never reveals any of this. */
 export const passwordResets = sqliteTable("password_resets", {
   email: text("email").primaryKey(),
   codeHash: text("code_hash").notNull(),
@@ -85,9 +88,11 @@ export const resetAttempts = sqliteTable("reset_attempts", {
 /* Server-side app settings (migration 0013): key/value rows the
    client never sees. Today: the Open-Meteo weather cache for Pune
    ("weather:pune"), the user's Google Gemini API key for the real
-   vision scan ("gemini_api_key"), and the Google sign-in OAuth
+   vision scan ("gemini_api_key"), the Google sign-in OAuth
    credentials ("google_oauth_client_id" / "google_oauth_client_
-   secret" / "google_oauth_redirect_uri"). Secrets are stored only
+   secret" / "google_oauth_redirect_uri"), and the Resend
+   credentials for standalone password-reset email
+   ("resend_api_key" / "resend_from_address"). Secrets are stored only
    here, are never returned by any action (settings actions report
    only whether one is configured; the OAuth client ID — public by
    design in OAuth — is the one value a settings action may show),

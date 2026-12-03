@@ -797,6 +797,8 @@ function authErrorMessage(e: unknown): string {
     "Google sign-in didn't work", "Google sign-in isn't set up yet", "Google sign-in was cancelled",
     "doesn't look like a Google OAuth client ID", "The redirect URI must start with",
     "Paste the OAuth client secret", "Type your account email exactly",
+    "Resend rejected that API key", "Couldn't reach Resend", "Resend answered in an unexpected way",
+    "That From address doesn't parse", "Paste the Resend API key",
   ];
   for (const p of phrases) {
     const at = text.indexOf(p);
@@ -5090,6 +5092,96 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
   );
 }
 
+/* Email settings: the Resend sender behind password-reset email on
+   a standalone server (e.g. the Render deploy), where there is no
+   agent to send through Gmail. The From address is shown (it's the
+   public sender address); the API key is write-only — saved to the
+   server, checked against Resend at save time, and never read back,
+   exactly like the Gemini key and Google secret above. */
+function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) => void }) {
+  const qc = useQueryClient();
+  const settings = useQuery({ queryKey: ["email-settings", userId], queryFn: () => aiService.getEmailSettings(userId) });
+  const [apiKey, setApiKey] = useState("");
+  const [fromAddress, setFromAddress] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+  /* Prefill the From address once the saved settings arrive; the
+     key input always starts empty (it is never read back). */
+  useEffect(() => {
+    if (!hydrated && settings.data) {
+      setFromAddress(settings.data.fromAddress);
+      setHydrated(true);
+    }
+  }, [settings.data, hydrated]);
+  const save = useMutation({
+    mutationFn: async () => await aiService.saveEmailSettings(userId, {
+      fromAddress: fromAddress.trim(),
+      ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+    }),
+    onSuccess: () => { setApiKey(""); setFormError(null); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings saved — standalone password-reset email is on ✦"); },
+    onError: (e) => setFormError(authErrorMessage(e)),
+  });
+  const remove = useMutation({
+    mutationFn: async () => await aiService.removeEmailSettings(userId),
+    onSuccess: () => { setApiKey(""); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings removed — standalone reset codes record “no-email-channel” again."); },
+    onError: (e) => setFormError(authErrorMessage(e)),
+  });
+  const configured = settings.data?.configured ?? false;
+  const keySaved = settings.data?.keyConfigured ?? false;
+  const inputCls = "w-full rounded-xl border px-4 py-2.5 text-sm";
+  const inputStyle = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
+  const labelCls = "mb-1.5 block text-xs font-bold tracking-wide uppercase";
+  return (
+    <div className="mt-4">
+      {settings.isPending ? <p className="text-sm" style={{ color: "var(--dim)" }}>Checking your email settings…</p> : (
+        <>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+            {configured ? (
+              <><span className="font-bold" style={{ color: "var(--sage)" }}>● Reset email is ON for standalone deploys.</span>{" "}
+              On this hosted app, password-reset codes are emailed by your agent through Gmail, exactly as before. On a standalone server (the Render deploy) there is no agent, so the same code is sent through Resend from the address below instead. A failed send is recorded on the server only — the person resetting always sees the same generic response.</>
+            ) : (
+              <>Email isn't set up yet. That only matters on a standalone deploy (e.g. Render): this hosted app emails password-reset codes through your agent's Gmail, but a standalone server has no agent — without a sender configured there, a reset code is created and recorded as “no-email-channel”, and nothing is mailed. Add a free Resend account's sending-only API key and a From address here to fix that. The key is checked with Resend, stored only on the server, and never shown again.</>
+            )}
+          </p>
+          <div className="mt-4 grid gap-4">
+            <div>
+              <label htmlFor="resend-api-key" className={labelCls} style={{ color: "var(--dim)" }}>Resend API key</label>
+              <input id="resend-api-key" {...FIELDS.saveEmailSettings.apiKey} type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)}
+                placeholder={keySaved ? "Saved on the server — paste a new one only to replace it" : "re_… (sending-only key from resend.com)"} autoComplete="off"
+                className={inputCls} style={inputStyle} />
+            </div>
+            <div>
+              <label htmlFor="resend-from-address" className={labelCls} style={{ color: "var(--dim)" }}>From address</label>
+              <input id="resend-from-address" {...FIELDS.saveEmailSettings.fromAddress} type="text" value={fromAddress} onChange={(e) => setFromAddress(e.target.value)}
+                placeholder="Vesh <hello@vesh.in>" autoComplete="off"
+                className={inputCls} style={inputStyle} />
+              <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
+                Resend only delivers to real people from a domain verified in your Resend account — until vesh.in is bought and verified there, sends from it will fail (and the failure is recorded server-side, never shown to the person resetting). Resend's free tier covers 3,000 emails a month, far beyond reset-code volume.
+              </p>
+            </div>
+          </div>
+          {formError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{formError}</p> : null}
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" disabled={save.isPending} onClick={() => {
+              if (!fromAddress.trim()) { setFormError("Add the From address first — e.g. Vesh <hello@vesh.in>."); return; }
+              if (!apiKey.trim() && !keySaved) { setFormError("Paste the Resend API key too — it's stored on the server, never in the app."); return; }
+              setFormError(null); save.mutate();
+            }}
+              className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+              {save.isPending ? "Checking with Resend…" : configured ? "Update email settings" : "Save & turn on reset email"}
+            </button>
+            {configured ? (
+              <button type="button" disabled={remove.isPending} onClick={() => remove.mutate()} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+                {remove.isPending ? "Removing…" : "Turn off reset email"}
+              </button>
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function ProfileDataControls({ userId, toast, isDemo, isGoogle, accountEmail, onDeleted }: { userId: number; toast: (m: string) => void; isDemo: boolean; isGoogle: boolean; accountEmail: string; onDeleted: () => void }) {
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState(false);
@@ -5272,6 +5364,11 @@ function Profile({ userId, name, email, authProvider, onLogout, toast }: { userI
       <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Google Sign-In settings">
         <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Sign-In — Google</h2>
         <GoogleSignInSettings userId={userId} toast={toast} />
+      </section>
+
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Email settings">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Email — Password Reset via Resend</h2>
+        <EmailSettings userId={userId} toast={toast} />
       </section>
 
       <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Your data controls">

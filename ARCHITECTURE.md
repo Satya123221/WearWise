@@ -296,7 +296,28 @@ per-feature data plan and the sandbox verification of this wave.
   expiry, single-use) and queues the email through the user's own
   agent via the connected Gmail account (`users.messages.send`);
   the response is the same generic success for real, unknown and
-  demo emails. `resetPassword` redeems the code: sets the new
+  demo emails. Standalone email (2026-12-03): where there is no
+  agent (the Render deploy), the same action sends the code
+  through Resend instead — a plain `fetch` POST to
+  `https://api.resend.com/emails`, no new dependency — when Email
+  Settings are configured, and records `no-email-channel` on the
+  reset row when they aren't (the code exists, nothing can mail
+  it). The send outcome is recorded on `password_resets.delivery`
+  (`resend:<message id>` / `resend-failed`), never exposed in the
+  response. Credentials are managed in Profile → Email Settings
+  (`getEmailSettings` / `saveEmailSettings` /
+  `removeEmailSettings`): a sending-only Resend API key + From
+  address in `app_settings` (no new migration); the key is stored
+  server-side only, never returned, and is verified against
+  Resend before a new one is stored (an intentionally empty POST
+  — Resend authenticates before validating, so a live sending key
+  answers 422 and a bogus one 401). Honest status: settings,
+  refusals and the generic-response/lockout behaviour are
+  sandbox-verified, but live delivery is NOT — no Resend account
+  or verified domain exists yet, and Resend only delivers to real
+  recipients from a verified domain, so the end-to-end reset on a
+  standalone deploy waits on vesh.in being bought and verified
+  with Resend. `resetPassword` redeems the code: sets the new
   PBKDF2 hash, deletes the code, clears the login + reset counters
   and ends every session for the account. Verification attempts
   throttle exactly like login (5 failures in 15 minutes locks that

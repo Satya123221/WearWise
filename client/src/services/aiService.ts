@@ -345,6 +345,21 @@ export const aiService = {
     return api.removeGoogleSettings({ userId });
   },
 
+  /** Email settings: configuration state only — the From address
+      may be shown; the Resend API key is server-side only and never
+      comes back (only whether one is saved). */
+  async getEmailSettings(userId: number) {
+    return api.getEmailSettings({ userId });
+  },
+
+  async saveEmailSettings(userId: number, input: { apiKey?: string; fromAddress: string }) {
+    return api.saveEmailSettings({ userId, ...input });
+  },
+
+  async removeEmailSettings(userId: number) {
+    return api.removeEmailSettings({ userId });
+  },
+
   /** Demo Mode (§20): restore the original demo wardrobe + history. */
   async resetDemoWardrobe(userId: number) {
     return api.resetDemoWardrobe({ userId });

@@ -126,6 +126,20 @@ derived from the wardrobe rows, never stored as frozen counters.
   screen honestly shows "Google sign-in isn't set up yet" — the flow
   and every refusal path are built and sandbox-verified, but no real
   Google sign-in has been exercised.
+- **Password-reset email on standalone deploys** (2026-12-03): on
+  this hosted app, reset codes are emailed by the user's agent
+  through Gmail. A standalone server (the Render deploy) has no
+  agent, so there the code is sent through [Resend](https://resend.com)
+  (free tier) when a sending-only API key + From address are saved
+  under Profile → Email Settings — the key is verified against
+  Resend at save time, stored server-side only and never returned.
+  With no key configured, the reset row honestly records
+  `no-email-channel` and nothing is mailed; the requester always
+  sees the same generic response either way. It is **not live
+  yet**: no Resend account or verified domain exists, and Resend
+  only delivers to real recipients from a verified domain — the
+  end-to-end test waits on `vesh.in` being bought and verified
+  with Resend.
 
 ---
 
@@ -136,7 +150,8 @@ uploaded clothes photos, the six new Unique Edge features —
 Swap & Lend Circle, Wash & Care Coach, Event Runway Planner, Style
 Time Machine, No-Buy Challenge and Rewear Impact Score — the
 2026-11-30 upload upgrade, the 2026-12-02 live weather, real AI
-scan and finished auth, and the 2026-12-02 Google sign-in), in one
+scan and finished auth, and the 2026-12-02 Google sign-in, and the 2026-12-03
+Resend email sender for standalone password reset), in one
 `wearwise/` folder. To put it on GitHub:
 
 1. Unzip it, then go to <https://github.com/new> and create an empty
@@ -219,11 +234,13 @@ bun run build       # builds server actions and the client bundle
   for existing rows, 0013 adds password-reset, reset-attempt and
   app-settings tables, 0014 adds the Google `google_sub` link and
   the `google_oauth_states` table).
-- No environment variables are needed (see `.env.example`); the two
+- No environment variables are needed (see `.env.example`); the three
   optional keys — a Google Gemini API key for the real vision scan
-  (Profile → AI Scan Settings) and the Google OAuth client ID +
+  (Profile → AI Scan Settings), the Google OAuth client ID +
   secret behind "Continue with Google" (Profile → Google Sign-In
-  Settings) — are saved in the app, never as env vars.
+  Settings), and the Resend API key + From address for standalone
+  password-reset email (Profile → Email Settings) — are saved in
+  the app, never as env vars.
 
 Note: the client talks to the server actions through
 `@hatch/space-sdk`, Muse's hosting SDK. Running WearWise fully

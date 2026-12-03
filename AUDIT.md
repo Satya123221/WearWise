@@ -33,7 +33,9 @@ SQLite via Drizzle — profiles · wardrobe_items · saved_outfits ·
 External: Meta Catalog (build-time snapshot for the real branded
    seed/catalogue) · Open-Meteo live weather (runtime, cached
    30 min) · Google Gemini vision (runtime, only when the user has
-   saved a key) · Gmail via the user's agent (password-reset codes)
+   saved a key) · Gmail via the user's agent (password-reset codes
+   on the hosted app) · Resend (password-reset codes on standalone
+   deploys, only when a key is configured in Email Settings)
 ```
 
 ## WearWise Technical Health
@@ -259,6 +261,47 @@ OAuth client is created, its credentials saved in the app, the
 app's page address (e.g. https://vesh.in/ on the standalone site)
 registered as the authorized redirect URI, and a real Google
 account has signed in end to end.
+
+**Resend email for standalone password reset — added 2026-12-03
+(post-audit feature pass, not a ranked issue).** On the hosted app
+the reset code is emailed by the user's agent through Gmail; a
+standalone server (the Render deploy) has no agent, so the code
+was minted and recorded as "no-email-channel" and nothing was
+mailed. `requestPasswordReset` now branches on where it runs: the
+agent path is first and unchanged when an agent is present; when
+there is none, the code is sent via Resend (a plain `fetch` POST
+to `https://api.resend.com/emails`, no new dependency) if Email
+Settings are configured, and the row keeps recording
+"no-email-channel" when they aren't. The outcome is written to the
+`password_resets.delivery` field — `resend:<message id>` on
+success, `resend-failed` on failure — and never leaks into the
+response, which stays the same generic success for real, unknown
+and demo emails. Credentials live in `app_settings` (migration
+0013's table; no new migration) via Profile → Email Settings
+(`getEmailSettings` / `saveEmailSettings` /
+`removeEmailSettings`): a sending-only API key + From address,
+stored server-side only, the key never returned by any action. A
+newly pasted key is verified against Resend before it is stored,
+via an intentionally empty POST to the send endpoint — Resend
+authenticates before validating, so a live sending key answers
+422 while a bogus one answers 401 "API key is invalid" (both
+confirmed against the real API). Verified in the sandbox:
+unconfigured state reported honestly; a bogus key refused at save
+time by Resend's real 401; no-key and unparseable-From saves
+refused with nothing stored; identical generic
+`requestPasswordReset` responses for a real account, a
+nonexistent email and the demo email; 5 wrong codes refused
+generically, the 6th reset-locked, reset requests still generic
+while locked; register / password login / demo login / logout and
+`deleteAccount`'s per-table report all unchanged. NOT verified:
+live Resend delivery and the standalone branch of
+`requestPasswordReset` itself — this runtime always has an agent,
+so the Gmail path is what runs here, and no Resend account or
+verified domain exists yet. Resend only delivers to real
+recipients from a verified domain, so the end-to-end test
+(request code → email arrives → reset → login) waits on vesh.in
+being bought and verified with Resend and a real key saved in
+Email Settings. Until then, no live delivery is claimed.
 
 ## Low priority issues
 
