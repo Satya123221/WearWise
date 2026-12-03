@@ -28,7 +28,7 @@ type Item = ApiResponse<typeof api, "listItems">["items"][number];
 type Outfit = ApiResponse<typeof api, "generateOutfit">["outfit"];
 type Product = ApiResponse<typeof api, "recommendProducts">["products"][number];
 type Analysis = ApiResponse<typeof api, "analyzePurchase">["analysis"];
-type View = "home" | "dashboard" | "wardrobe" | "add" | "stylist" | "snap" | "buy" | "shop" | "brands" | "analytics" | "pack" | "profile" | "edge" | "intelligence";
+type View = "home" | "dashboard" | "wardrobe" | "add" | "stylist" | "snap" | "buy" | "shop" | "brands" | "analytics" | "pack" | "profile" | "edge" | "intelligence" | "privacy" | "terms";
 
 const IMAGES: Record<string, string> = { hero: heroImg, overshirt: overshirtImg, blacktee: blackteeImg };
 const OCCASIONS = ["College", "Casual", "Date", "Party", "Interview", "Wedding", "Travel", "Festive", "Gym"];
@@ -587,7 +587,7 @@ function SectionHead({ kicker, title, sub }: { kicker: string; title: ReactNode;
 /* Auth modal                                                          */
 /* ------------------------------------------------------------------ */
 
-type AuthSubmit = { mode: "login" | "register"; name: string; email: string; password: string };
+type AuthSubmit = { mode: "login" | "register"; name: string; email: string; password: string; consent?: boolean; ageConfirmed?: boolean };
 type ResetSubmit = { email: string; code: string; newPassword: string };
 
 /* Google's "G" mark for the sign-in button (Google's own brand
@@ -603,20 +603,27 @@ function GoogleLogo() {
   );
 }
 
-function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, onGoogle, googleConfigured, googleBusy }: {
+function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, registerStage, onVerify, verifyBusy, verifyError, onResendCode, resendBusy, onShowLegal, onGoogle, googleConfigured, googleBusy }: {
   open: boolean; onClose: () => void;
-  onLogin: (a: AuthSubmit) => void; onDemo: () => void; busy: boolean; error: string | null;
+  onLogin: (a: AuthSubmit) => void; onRegister: (a: AuthSubmit) => void; onDemo: () => void; busy: boolean; error: string | null;
   onForgot: (email: string) => void; onReset: (a: ResetSubmit) => void;
   resetBusy: boolean; resetError: string | null; resetStage: "none" | "sent" | "done";
+  registerStage: "none" | "sent"; onVerify: (a: { email: string; code: string }) => void;
+  verifyBusy: boolean; verifyError: string | null;
+  onResendCode: (email: string) => void; resendBusy: boolean;
+  onShowLegal: (page: "privacy" | "terms") => void;
   onGoogle: () => void; googleConfigured: boolean | null; googleBusy: boolean;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
-  const [view, setView] = useState<"auth" | "forgot" | "reset">("auth");
+  const [view, setView] = useState<"auth" | "forgot" | "reset" | "verify">("auth");
   const [name, setName] = useState("Satyajeet");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
+  const [verifyCode, setVerifyCode] = useState("");
+  const [consent, setConsent] = useState(false);
+  const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   /* The reset stage lives with the mutations in the shell: a sent
      code advances the modal to the code form; a finished reset
@@ -625,12 +632,31 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onRe
     if (resetStage === "sent") setView("reset");
     if (resetStage === "done") { setView("auth"); setMode("login"); setCode(""); setNewPassword(""); }
   }, [resetStage]);
+  /* Registration no longer signs in directly: the server emails a
+     verification code and the modal advances to the code form. */
+  useEffect(() => {
+    if (registerStage === "sent") setView("verify");
+  }, [registerStage]);
   if (!open) return null;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!email.trim() || !password) { setFormError("Enter your email and password to continue."); return; }
+    if (mode === "register") {
+      if (!consent) { setFormError("Please agree to the Terms of Service and Privacy Policy to create your account."); return; }
+      if (!ageConfirmed) { setFormError("WearWise is for users aged 18 or over — please confirm you're 18 or older."); return; }
+      setFormError(null);
+      onRegister({ mode, name: name.trim() || "Friend", email: email.trim(), password, consent, ageConfirmed });
+      return;
+    }
     setFormError(null);
     onLogin({ mode, name: name.trim() || "Friend", email: email.trim(), password });
+  };
+  const submitVerify = (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) { setFormError("Enter the email you registered with first."); return; }
+    if (!verifyCode.trim()) { setFormError("Enter the 6-digit code from your email."); return; }
+    setFormError(null);
+    onVerify({ email: email.trim(), code: verifyCode.trim() });
   };
   const submitForgot = (e: FormEvent) => {
     e.preventDefault();
@@ -656,7 +682,36 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onRe
     <div className="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Log in to WearWise">
       <button type="button" aria-label="Close login" className="absolute inset-0 h-full w-full cursor-default" style={{ background: "rgba(4,4,6,.72)", backdropFilter: "blur(6px)" }} onClick={onClose} />
       <div className="anim-pop relative w-full max-w-md rounded-t-3xl sm:rounded-3xl border p-7" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
-        {view === "forgot" || view === "reset" ? (
+        {view === "verify" ? (
+          <>
+            <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Verify your email</p>
+            <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Check your email.</h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+              If that email can be registered, a 6-digit verification code is on its way there now. Enter it below to finish creating your account and sign in — the code expires in 10 minutes and works once. Until it's entered, the account can't be used.
+            </p>
+            <form className="mt-5 grid gap-4" onSubmit={submitVerify}>
+              <div>
+                <label htmlFor="verify-email" className={labelCls} style={{ color: "var(--dim)" }}>Email</label>
+                <input id="verify-email" {...FIELDS.verifyEmail.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com"
+                  className={inputCls} style={inputStyle} />
+              </div>
+              <div>
+                <label htmlFor="verify-code" className={labelCls} style={{ color: "var(--dim)" }}>6-digit code</label>
+                <input id="verify-code" {...FIELDS.verifyEmail.code} inputMode="numeric" autoComplete="one-time-code" value={verifyCode} onChange={(e) => setVerifyCode(e.target.value)} placeholder="123456"
+                  className={inputCls} style={inputStyle} />
+              </div>
+              {(verifyError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{verifyError ?? formError}</p> : null}
+              <button type="submit" disabled={verifyBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                {verifyBusy ? "Verifying…" : "Verify & sign in"}
+              </button>
+              <button type="button" disabled={resendBusy || !email.trim()} onClick={() => { setFormError(null); onResendCode(email.trim()); }}
+                className="btn-lift rounded-full border py-3 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
+                {resendBusy ? "Sending…" : "Email me a new code"}
+              </button>
+            </form>
+            <button type="button" onClick={() => { setFormError(null); setView("auth"); }} className="btn-lift mt-4 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>← Back to log in</button>
+          </>
+        ) : view === "forgot" || view === "reset" ? (
           <>
             <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Password reset</p>
             <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>{view === "forgot" ? "Forgot your password?" : "Check your email."}</h2>
@@ -708,7 +763,7 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onRe
             <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Your wardrobe is waiting.</h2>
             <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
               {mode === "register"
-                ? "Create your account with a password. New accounts start with a wardrobe of real branded pieces — Nike, Levi’s, H&M, Allen Solly, Manyavar and more, at real prices — then make it yours."
+                ? "Create your account with a password. We'll email you a 6-digit code to verify your email — the account signs in once the code is entered. New accounts start with a wardrobe of real branded pieces — Nike, Levi’s, H&M, Allen Solly, Manyavar and more, at real prices — then make it yours."
                 : "Log in with your email and password. Signed in before passwords existed? Your first password login sets a password for your existing account and signs you in."}
             </p>
             {resetStage === "done" ? (
@@ -745,15 +800,38 @@ function AuthModal({ open, onClose, onLogin, onDemo, busy, error, onForgot, onRe
                     className={inputCls} style={inputStyle} />
                 )}
               </div>
+              {mode === "register" ? (
+                <div className="grid gap-2.5">
+                  <label htmlFor="auth-consent" className="flex cursor-pointer items-start gap-2.5 text-sm leading-relaxed" style={{ color: "var(--text)" }}>
+                    <input id="auth-consent" {...FIELDS.register.consent} type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#c8a15a]" />
+                    <span>
+                      I agree to the{" "}
+                      <button type="button" onClick={() => onShowLegal("terms")} className="font-semibold underline underline-offset-2" style={{ color: "var(--accent)" }}>Terms of Service</button>
+                      {" "}and{" "}
+                      <button type="button" onClick={() => onShowLegal("privacy")} className="font-semibold underline underline-offset-2" style={{ color: "var(--accent)" }}>Privacy Policy</button>
+                    </span>
+                  </label>
+                  <label htmlFor="auth-age" className="flex cursor-pointer items-start gap-2.5 text-sm leading-relaxed" style={{ color: "var(--text)" }}>
+                    <input id="auth-age" {...FIELDS.register.ageConfirmed} type="checkbox" checked={ageConfirmed} onChange={(e) => setAgeConfirmed(e.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#c8a15a]" />
+                    <span>I confirm I am 18 years or older.</span>
+                  </label>
+                </div>
+              ) : null}
               {(error ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{error ?? formError}</p> : null}
               <button type="submit" disabled={busy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
                 {busy ? "Signing you in…" : mode === "register" ? "Create Account" : "Log In"}
               </button>
               {mode === "login" ? (
-                <button type="button" disabled={busy} onClick={() => { setFormError(null); setView("forgot"); }}
-                  className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
-                  Forgot password?
-                </button>
+                <>
+                  <button type="button" disabled={busy} onClick={() => { setFormError(null); setView("forgot"); }}
+                    className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                    Forgot password?
+                  </button>
+                  <button type="button" disabled={busy} onClick={() => { setFormError(null); setView("verify"); }}
+                    className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                    Registered but never got verified? Enter your code
+                  </button>
+                </>
               ) : null}
               <button type="button" disabled={busy} onClick={onDemo}
                 className="btn-lift rounded-full border py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
@@ -799,6 +877,11 @@ function authErrorMessage(e: unknown): string {
     "Paste the OAuth client secret", "Type your account email exactly",
     "Resend rejected that API key", "Couldn't reach Resend", "Resend answered in an unexpected way",
     "That From address doesn't parse", "Paste the Resend API key",
+    "agree to the Terms of Service and Privacy Policy", "18 or older",
+    "Only the app owner can change these settings", "settings not changed",
+    "Too many sign-up attempts", "Too many verification attempts",
+    "Google isn't linked to this account", "only sign-in method",
+    "isn't one of this app's own addresses",
   ];
   for (const p of phrases) {
     const at = text.indexOf(p);
@@ -1196,11 +1279,20 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
                     Colour harmony, occasion fit and formality all line up for {activeUseCase.label.toLowerCase()}. {usingOwnWardrobe ? "Built from pieces you already own." : "Log in and this look is rebuilt from your own wardrobe."}
                   </p>
                 </div>
-                <div className="mt-4 flex gap-1.5" role="group" aria-label="Look selector">
-                  {activeUseCase.looks.map((_, li) => (
-                    <button key={li} type="button" onClick={() => setUseCaseLook(li)} aria-pressed={useCaseLook % activeUseCase.looks.length === li} aria-label={`Show look ${li + 1} for ${activeUseCase.label}`}
-                      className="h-2 flex-1 rounded-full" style={{ background: useCaseLook % activeUseCase.looks.length === li ? "var(--accent)" : "var(--border)" }} />
-                  ))}
+                {/* Look switcher: labelled controls, not bare bars — a bare
+                    h-2 <button> gets stretched to the global 2.25rem tap-target
+                    min-height in theme.css and renders as a big blank pill. */}
+                <div className="mt-4 flex gap-2" role="group" aria-label="Look selector">
+                  {activeUseCase.looks.map((_, li) => {
+                    const isActiveLook = useCaseLook % activeUseCase.looks.length === li;
+                    return (
+                      <button key={li} type="button" onClick={() => setUseCaseLook(li)} aria-pressed={isActiveLook} aria-label={`Show look ${li + 1} for ${activeUseCase.label}`}
+                        className="btn-lift flex flex-1 flex-col items-center justify-center gap-1.5 rounded-xl px-3 py-2">
+                        <span className="h-1.5 w-full rounded-full" style={{ background: isActiveLook ? "var(--accent)" : "var(--border)", transition: "background .3s" }} aria-hidden="true" />
+                        <span className="text-[10px] font-bold tracking-[0.14em] uppercase" style={{ color: isActiveLook ? "var(--accent)" : "var(--dim)" }}>Look {li + 1}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1215,7 +1307,7 @@ function Landing({ go, openAuth, items }: { go: (v: View) => void; openAuth: () 
 
       {/* ---------- BRANDS ---------- */}
       <section className="mx-auto max-w-6xl px-5 py-16" aria-label="Real brands in WearWise">
-        <SectionHead kicker="Real Brands · Real Clothes" title={<>Not made-up clothes.<br />The brands you actually buy.</>} sub="WearWise now runs on real products, not made-up ones: a directory of 60 brands that exist and sell in India, a starting wardrobe of 24 real branded pieces, and 18 real products in Smart Shop — Nike, Levi’s, H&M, Allen Solly, Manyavar, FabIndia and more, at real ₹ prices with links to the real product pages." />
+        <SectionHead kicker="Real Brands · Real Clothes" title={<>Not made-up clothes.<br />The brands you actually buy.</>} sub="WearWise now runs on real products, not made-up ones: a directory of 60 brands that exist and sell in India, a starting wardrobe of 24 real branded pieces, and 18 real products in Smart Shop — Nike, Levi’s, H&M, Allen Solly, Manyavar, FabIndia and more, at real ₹ prices (checked November 2026) with links to the real product pages." />
         <div className="mt-10 flex flex-wrap justify-center gap-2">
           {["Nike", "Adidas", "PUMA", "Levi’s", "H&M", "Zara", "Uniqlo", "Tommy Hilfiger", "Allen Solly", "Van Heusen", "Louis Philippe", "Peter England", "Manyavar", "FabIndia", "Jack & Jones", "U.S. Polo Assn.", "Marks & Spencer", "Woodland", "Roadster", "Spykar"].map((b) => (
             <button key={b} type="button" onClick={() => go("brands")} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text)" }}>{b}</button>
@@ -2878,7 +2970,7 @@ function BuySkip({ userId, go }: { userId: number; go: (v: View) => void }) {
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Buy or Skip</p>
       <h1 className="font-display mt-2 max-w-2xl text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>Before you buy it, ask WearWise.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>These samples are real products from real brands at real prices. Pick one — or type any product — and let AI decide whether it belongs in your wardrobe.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>These samples are real products from real brands at real prices (catalogue prices checked November 2026 — the retailer's live price may have moved since). Pick one — or type any product — and let AI decide whether it belongs in your wardrobe.</p>
 
       <div className="mt-6 flex flex-wrap gap-2" role="group" aria-label="Sample products">
         {BUY_SAMPLES.map((s, i) => (
@@ -3234,11 +3326,22 @@ function SnapStyle({ userId, go }: { userId: number; go: (v: View) => void }) {
   const [fileName, setFileName] = useState("");
   const [applied, setApplied] = useState<Set<string>>(new Set());
   const [swaps, setSwaps] = useState<Map<string, Item>>(new Map());
-  const scan = useMutation({ mutationFn: (v: { hint: string; sampleIndex: number }) => api.analyzeOutfitPhoto({ userId, hint: v.hint, sampleIndex: v.sampleIndex }) });
+  const scan = useMutation({ mutationFn: (v: { hint: string; sampleIndex: number; photo: UploadedPhoto | null }) => api.analyzeOutfitPhoto({ userId, hint: v.hint, sampleIndex: v.sampleIndex, photo: v.photo }) });
 
-  const start = (name: string, idx: number, url: string | null) => {
+  const start = (name: string, idx: number, url: string | null, photo: UploadedPhoto | null) => {
     setFileName(name); setPreview(url); setPhase("scanning"); setApplied(new Set()); setSwaps(new Map()); scan.reset();
-    setTimeout(() => { scan.mutate({ hint: name, sampleIndex: idx }); setPhase("done"); }, 2100);
+    setTimeout(() => { scan.mutate({ hint: name, sampleIndex: idx, photo }); setPhase("done"); }, 2100);
+  };
+  /* A picked/dropped photo is downscaled in the browser (the same
+     pipeline the wardrobe scan uses) and sent WITH the score
+     request — the server can then read the photo itself when the
+     Gemini scan is on. If processing fails the score still runs,
+     honestly labelled as a sample/style score. */
+  const startWithFile = (f: File) => {
+    const url = URL.createObjectURL(f);
+    void processPhotoFile(f)
+      .then((photo) => start(f.name, Math.floor(Math.random() * 4), url, photo))
+      .catch(() => start(f.name, Math.floor(Math.random() * 4), url, null));
   };
   const r = scan.data;
   const displayLook: Item[] = (r?.look ?? []).map((it) => {
@@ -3265,13 +3368,13 @@ function SnapStyle({ userId, go }: { userId: number; go: (v: View) => void }) {
     <div className="mx-auto max-w-6xl px-5 py-8 md:py-12">
       <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Snap &amp; Style</p>
       <h1 className="font-display mt-2 max-w-2xl text-4xl leading-[1.05] font-medium md:text-5xl" style={{ color: "var(--text)" }}>Wearing it already? Get a second opinion.</h1>
-      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Upload a photo of the outfit you're wearing. WearWise scores it, explains the score, and suggests upgrades from clothes you already own — tap a suggestion and watch the look update.</p>
+      <p className="mt-3 max-w-xl" style={{ color: "var(--dim)" }}>Upload a photo of the outfit you're wearing and get a second opinion, plus upgrades from clothes you already own. When the AI scan is switched on (Profile → AI Scan), Gemini vision scores the photo itself; otherwise the score is a style score for a look from your wardrobe — every result is labelled with which one it is.</p>
 
       {phase === "idle" ? (
         <>
           <div className="mt-8 rounded-3xl border-2 border-dashed p-10 text-center" style={{ borderColor: "var(--border)", background: "var(--surface)" }}
             onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) start(f.name, Math.floor(Math.random() * 4), URL.createObjectURL(f)); }}>
+            onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) startWithFile(f); }}>
             <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Upload your outfit</p>
             <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed" style={{ color: "var(--dim)" }}>A full-length mirror photo in decent light scores best. On a phone, “Take a Photo” opens your camera directly.</p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
@@ -3279,12 +3382,12 @@ function SnapStyle({ userId, go }: { userId: number; go: (v: View) => void }) {
               <button type="button" onClick={() => fileRef.current?.click()} className="btn-lift rounded-full border px-7 py-3 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Take a Photo</button>
             </div>
             <input ref={fileRef} type="file" accept="image/*" capture="environment" className="hidden" aria-label="Upload or take an outfit photo"
-              onChange={(e) => { const f = e.target.files?.[0]; if (f) start(f.name, Math.floor(Math.random() * 4), URL.createObjectURL(f)); }} />
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) startWithFile(f); }} />
           </div>
           <p className="mt-8 text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>No photo handy? Score a sample look</p>
           <div className="mt-3 flex flex-wrap gap-2">
             {SNAP_SAMPLES.map((s, i) => (
-              <button key={s} type="button" onClick={() => start(s, i, null)} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>{s}</button>
+              <button key={s} type="button" onClick={() => start(s, i, null, null)} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)", background: "var(--surface)" }}>{s}</button>
             ))}
           </div>
         </>
@@ -3310,8 +3413,14 @@ function SnapStyle({ userId, go }: { userId: number; go: (v: View) => void }) {
             ) : null}
           </div>
           <div>
-            {phase === "scanning" || !r ? (
-              <AiSteps steps={r?.steps ?? ["Scanning your outfit photo", "Reading colours & fit", "Scoring against the occasion", "Finding upgrades you already own"]} title="Reading your outfit" />
+            {scan.isError ? (
+              <div className="anim-fade-up rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} role="alert">
+                <h2 className="font-display text-2xl" style={{ color: "var(--text)" }}>That score didn't run</h2>
+                <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--danger)" }}>{authErrorMessage(scan.error)}</p>
+                <button type="button" onClick={() => { setPhase("idle"); setPreview(null); scan.reset(); }} className="btn-lift mt-4 rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Try again</button>
+              </div>
+            ) : phase === "scanning" || !r ? (
+              <AiSteps steps={r?.steps ?? ["Reading your look", "Scoring colour, fit & occasion", "Finding upgrades you already own"]} title="Reading your outfit" />
             ) : (
               <div className="anim-fade-up">
                 <div className="flex items-center gap-6">
@@ -3338,6 +3447,10 @@ function SnapStyle({ userId, go }: { userId: number; go: (v: View) => void }) {
                   </div>
                 </div>
                 <p className="font-display mt-5 text-xl italic leading-snug" style={{ color: "var(--text)" }}>“{r.analysis}”</p>
+                <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--dim)" }} role="note">
+                  <span className="font-bold" style={{ color: r.source === "vision" ? "var(--sage)" : "var(--accent)" }}>{r.source === "vision" ? "✦ Scored from your photo — Gemini vision" : "Sample / style score"}</span>
+                  {" — "}{r.providerNote}
+                </p>
                 <h3 className="mt-6 text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--accent)" }}>AI Suggestions — tap to apply</h3>
                 <ul className="mt-3 grid gap-2">
                   {r.suggestions.map((s) => {
@@ -4938,26 +5051,58 @@ const FEEDBACK_KIND_LABEL: Record<string, string> = {
   worn: "👕 Wore an outfit", saved: "🔖 Saved an outfit",
 };
 
+/* Owner password re-confirmation for the global settings forms
+   (audit C1): the server requires the app owner's account password
+   on every save/remove of a provider secret, so each owner form
+   carries this field. Non-owners never see these forms at all —
+   they get the configured/not-configured status only. */
+function OwnerConfirmPassword({ id, value, onChange }: { id: string; value: string; onChange: (v: string) => void }) {
+  return (
+    <div className="mt-4 max-w-sm">
+      <label htmlFor={id} className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Confirm with your account password</label>
+      <input id={id} type="password" value={value} onChange={(e) => onChange(e.target.value)} autoComplete="current-password" placeholder="Owner account password"
+        className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+      <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>These settings are app-wide, so changing them needs the app owner's password again — being signed in isn't enough on its own.</p>
+    </div>
+  );
+}
+
+function OwnerManagedNote({ configured, onText, offText }: { configured: boolean; onText: string; offText: string }) {
+  return (
+    <p className="mt-4 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+      {configured
+        ? <><span className="font-bold" style={{ color: "var(--sage)" }}>● {onText}</span>{" "}</>
+        : <>{offText}{" "}</>}
+      This is an app-wide setting managed by the app owner — only the owner's account can change it.
+    </p>
+  );
+}
+
 /* AI Scan settings: the Gemini API key for real vision detection.
    The key is written to the server only — this component can save or
    remove it and see whether one is configured, but the key itself is
-   never read back, so the input is write-only by design. */
+   never read back, so the input is write-only by design. Owner-only
+   since the C1 lockdown: non-owners see the status, not the form. */
 function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: string) => void }) {
   const qc = useQueryClient();
   const settings = useQuery({ queryKey: ["vision-settings", userId], queryFn: () => aiService.getVisionSettings(userId) });
   const [keyInput, setKeyInput] = useState("");
   const [keyError, setKeyError] = useState<string | null>(null);
+  const [confirmPw, setConfirmPw] = useState("");
   const save = useMutation({
-    mutationFn: async () => await aiService.saveVisionKey(userId, keyInput.trim()),
-    onSuccess: () => { setKeyInput(""); setKeyError(null); qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key saved — real AI scan is on ✦"); },
+    mutationFn: async () => await aiService.saveVisionKey(userId, keyInput.trim(), confirmPw),
+    onSuccess: () => { setKeyInput(""); setConfirmPw(""); setKeyError(null); qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key saved — real AI scan is on ✦"); },
     onError: (e) => setKeyError(authErrorMessage(e)),
   });
   const remove = useMutation({
-    mutationFn: async () => await aiService.removeVisionKey(userId),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key removed — scans are starting guesses again."); },
+    mutationFn: async () => await aiService.removeVisionKey(userId, confirmPw),
+    onSuccess: () => { setConfirmPw(""); qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key removed — scans are starting guesses again."); },
     onError: (e) => setKeyError(authErrorMessage(e)),
   });
   const configured = settings.data?.configured ?? false;
+  if (settings.data && !settings.data.isOwner) {
+    return <OwnerManagedNote configured={configured} onText="Real AI scan is ON — a Gemini key is saved on the server." offText="No Gemini key is saved, so the upload scan is a starting guess." />;
+  }
   return (
     <div className="mt-4">
       {settings.isPending ? <p className="text-sm" style={{ color: "var(--dim)" }}>Checking your scan settings…</p> : configured ? (
@@ -4966,7 +5111,8 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
             <span className="font-bold" style={{ color: "var(--sage)" }}>● Real AI scan is ON.</span>{" "}
             A Gemini API key is saved on the server, and uploaded photos are read by Google Gemini vision — category, colour, pattern, material, style, fit and season come from the photo itself. Every result still lands in the editable review form first.
           </p>
-          <button type="button" disabled={remove.isPending} onClick={() => remove.mutate()} className="btn-lift mt-3 rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+          <OwnerConfirmPassword id="gemini-confirm-password" value={confirmPw} onChange={setConfirmPw} />
+          <button type="button" disabled={remove.isPending} onClick={() => { if (!confirmPw) { setKeyError("Enter your account password to confirm — this key is app-wide."); return; } setKeyError(null); remove.mutate(); }} className="btn-lift mt-3 rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
             {remove.isPending ? "Removing…" : "Remove Gemini key"}
           </button>
         </>
@@ -4980,11 +5126,12 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
             <input id="gemini-key" {...FIELDS.saveVisionKey.apiKey} type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)}
               placeholder="Paste your Gemini API key" autoComplete="off"
               className="min-w-0 flex-1 rounded-xl border px-4 py-2.5 text-sm sm:min-w-64" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
-            <button type="button" disabled={save.isPending} onClick={() => { if (!keyInput.trim()) { setKeyError("Paste your Gemini API key first — it's stored on the server, never in the app."); return; } setKeyError(null); save.mutate(); }}
+            <button type="button" disabled={save.isPending} onClick={() => { if (!keyInput.trim()) { setKeyError("Paste your Gemini API key first — it's stored on the server, never in the app."); return; } if (!confirmPw) { setKeyError("Enter your account password to confirm — this key is app-wide."); return; } setKeyError(null); save.mutate(); }}
               className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
               {save.isPending ? "Checking with Google…" : "Save key"}
             </button>
           </div>
+          <OwnerConfirmPassword id="gemini-confirm-password" value={confirmPw} onChange={setConfirmPw} />
         </>
       )}
       {keyError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{keyError}</p> : null}
@@ -5004,6 +5151,7 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
   const [clientSecret, setClientSecret] = useState("");
   const [redirectUri, setRedirectUri] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [confirmPw, setConfirmPw] = useState("");
   const [hydrated, setHydrated] = useState(false);
   /* Prefill the two visible values once the saved settings arrive;
      the secret input always starts empty (it is never read back). */
@@ -5018,18 +5166,22 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
     mutationFn: async () => await aiService.saveGoogleSettings(userId, {
       clientId: clientId.trim(),
       redirectUri: redirectUri.trim(),
+      password: confirmPw,
       ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
     }),
-    onSuccess: () => { setClientSecret(""); setFormError(null); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in settings saved — “Continue with Google” is live ✦"); },
+    onSuccess: () => { setClientSecret(""); setConfirmPw(""); setFormError(null); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in settings saved — “Continue with Google” is live ✦"); },
     onError: (e) => setFormError(authErrorMessage(e)),
   });
   const remove = useMutation({
-    mutationFn: async () => await aiService.removeGoogleSettings(userId),
-    onSuccess: () => { setClientSecret(""); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in turned off — the login screen shows it as not set up."); },
+    mutationFn: async () => await aiService.removeGoogleSettings(userId, confirmPw),
+    onSuccess: () => { setClientSecret(""); setConfirmPw(""); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in turned off — the login screen shows it as not set up."); },
     onError: (e) => setFormError(authErrorMessage(e)),
   });
   const configured = settings.data?.configured ?? false;
   const secretSaved = settings.data?.secretConfigured ?? false;
+  if (settings.data && !settings.data.isOwner) {
+    return <OwnerManagedNote configured={configured} onText="Google sign-in is ON." offText="Google sign-in isn't set up yet." />;
+  }
   const pageAddress = typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "";
   const inputCls = "w-full rounded-xl border px-4 py-2.5 text-sm";
   const inputStyle = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
@@ -5065,23 +5217,25 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
                 placeholder="https://vesh.in/" autoComplete="off"
                 className={inputCls} style={inputStyle} />
               <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
-                Google returns people to this app's own page after sign-in, so the redirect URI is the address of this page on the public site (for the standalone site, its home address — e.g. https://vesh.in/). It must be registered word-for-word under “Authorized redirect URIs” in the Google Cloud Console, or Google refuses the sign-in. This page's address right now is {pageAddress} — use the public address if it differs.
+                Google returns people to this app's own page after sign-in, so the redirect URI is the app's own home address — https://vesh.in/ for the public site. It must be registered word-for-word under “Authorized redirect URIs” in the Google Cloud Console, or Google refuses the sign-in. For safety, the server only accepts this app's own addresses (vesh.in, or localhost for local testing) — a redirect URI pointing anywhere else is refused. This page's address right now is {pageAddress}.
               </p>
             </div>
           </div>
           {formError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{formError}</p> : null}
+          <OwnerConfirmPassword id="google-confirm-password" value={confirmPw} onChange={setConfirmPw} />
           <div className="mt-3 flex flex-wrap gap-2">
             <button type="button" disabled={save.isPending} onClick={() => {
               if (!clientId.trim()) { setFormError("Paste the OAuth client ID first — it's in Google Cloud Console → Credentials."); return; }
               if (!redirectUri.trim()) { setFormError("Add the redirect URI — the app's own page address, registered in Google Cloud Console."); return; }
               if (!clientSecret.trim() && !secretSaved) { setFormError("Paste the OAuth client secret too — it's stored on the server, never in the app."); return; }
+              if (!confirmPw) { setFormError("Enter your account password to confirm — these settings are app-wide."); return; }
               setFormError(null); save.mutate();
             }}
               className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
               {save.isPending ? "Saving…" : configured ? "Update Google settings" : "Save & turn on Google sign-in"}
             </button>
             {configured ? (
-              <button type="button" disabled={remove.isPending} onClick={() => remove.mutate()} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+              <button type="button" disabled={remove.isPending} onClick={() => { if (!confirmPw) { setFormError("Enter your account password to confirm — these settings are app-wide."); return; } setFormError(null); remove.mutate(); }} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
                 {remove.isPending ? "Removing…" : "Turn off Google sign-in"}
               </button>
             ) : null}
@@ -5104,6 +5258,7 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
   const [apiKey, setApiKey] = useState("");
   const [fromAddress, setFromAddress] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [confirmPw, setConfirmPw] = useState("");
   const [hydrated, setHydrated] = useState(false);
   /* Prefill the From address once the saved settings arrive; the
      key input always starts empty (it is never read back). */
@@ -5116,18 +5271,22 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
   const save = useMutation({
     mutationFn: async () => await aiService.saveEmailSettings(userId, {
       fromAddress: fromAddress.trim(),
+      password: confirmPw,
       ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
     }),
-    onSuccess: () => { setApiKey(""); setFormError(null); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings saved — standalone password-reset email is on ✦"); },
+    onSuccess: () => { setApiKey(""); setConfirmPw(""); setFormError(null); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings saved — standalone password-reset email is on ✦"); },
     onError: (e) => setFormError(authErrorMessage(e)),
   });
   const remove = useMutation({
-    mutationFn: async () => await aiService.removeEmailSettings(userId),
-    onSuccess: () => { setApiKey(""); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings removed — standalone reset codes record “no-email-channel” again."); },
+    mutationFn: async () => await aiService.removeEmailSettings(userId, confirmPw),
+    onSuccess: () => { setApiKey(""); setConfirmPw(""); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings removed — standalone reset codes record “no-email-channel” again."); },
     onError: (e) => setFormError(authErrorMessage(e)),
   });
   const configured = settings.data?.configured ?? false;
   const keySaved = settings.data?.keyConfigured ?? false;
+  if (settings.data && !settings.data.isOwner) {
+    return <OwnerManagedNote configured={configured} onText="Reset email is ON for standalone deploys (Resend)." offText="Email settings aren't configured for standalone deploys." />;
+  }
   const inputCls = "w-full rounded-xl border px-4 py-2.5 text-sm";
   const inputStyle = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
   const labelCls = "mb-1.5 block text-xs font-bold tracking-wide uppercase";
@@ -5161,23 +5320,102 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
             </div>
           </div>
           {formError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{formError}</p> : null}
+          <OwnerConfirmPassword id="email-confirm-password" value={confirmPw} onChange={setConfirmPw} />
           <div className="mt-3 flex flex-wrap gap-2">
             <button type="button" disabled={save.isPending} onClick={() => {
               if (!fromAddress.trim()) { setFormError("Add the From address first — e.g. Vesh <hello@vesh.in>."); return; }
               if (!apiKey.trim() && !keySaved) { setFormError("Paste the Resend API key too — it's stored on the server, never in the app."); return; }
+              if (!confirmPw) { setFormError("Enter your account password to confirm — these settings are app-wide."); return; }
               setFormError(null); save.mutate();
             }}
               className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
               {save.isPending ? "Checking with Resend…" : configured ? "Update email settings" : "Save & turn on reset email"}
             </button>
             {configured ? (
-              <button type="button" disabled={remove.isPending} onClick={() => remove.mutate()} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+              <button type="button" disabled={remove.isPending} onClick={() => { if (!confirmPw) { setFormError("Enter your account password to confirm — these settings are app-wide."); return; } setFormError(null); remove.mutate(); }} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
                 {remove.isPending ? "Removing…" : "Turn off reset email"}
               </button>
             ) : null}
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+/* Account security (audit H9): change password (password accounts)
+   and sign out everywhere (every account). Changing the password
+   revokes all other sessions server-side; signing out everywhere
+   revokes this session too, so the parent logs the user out
+   locally as soon as it succeeds. */
+function AccountSecurity({ userId, isDemo, isGoogle, onSignedOutEverywhere, toast }: { userId: number; isDemo: boolean; isGoogle: boolean; onSignedOutEverywhere: () => void; toast: (m: string) => void }) {
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [confirmOut, setConfirmOut] = useState(false);
+  const [outError, setOutError] = useState<string | null>(null);
+  const change = useMutation({
+    mutationFn: async () => await aiService.changePassword(userId, currentPw, newPw),
+    onSuccess: (d) => {
+      setCurrentPw(""); setNewPw(""); setPwError(null);
+      toast(d.otherSessionsEnded > 0
+        ? `Password changed — ${d.otherSessionsEnded} other session${d.otherSessionsEnded === 1 ? "" : "s"} signed out. This device stays signed in.`
+        : "Password changed — this is your only session, and it stays signed in.");
+    },
+    onError: (e) => setPwError(authErrorMessage(e)),
+  });
+  const outAll = useMutation({
+    mutationFn: async () => await aiService.signOutEverywhere(userId),
+    onSuccess: (d) => {
+      toast(`Signed out everywhere — ${d.sessionsEnded} session${d.sessionsEnded === 1 ? "" : "s"} ended. You'll need to log in again.`);
+      onSignedOutEverywhere();
+    },
+    onError: (e) => setOutError(authErrorMessage(e)),
+  });
+  const submitChange = () => {
+    if (!currentPw) { setPwError("Enter your current password first."); return; }
+    if (newPw.length < 8) { setPwError("Your new password needs at least 8 characters."); return; }
+    if (newPw === currentPw) { setPwError("Your new password is the same as the current one — pick a different one."); return; }
+    setPwError(null);
+    change.mutate();
+  };
+  return (
+    <div className="mt-4">
+      {isDemo ? (
+        <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>The shared demo account has no password, so there's nothing to change here. Create your own account to set a password and manage its sessions.</p>
+      ) : isGoogle ? (
+        <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>This account signs in with Google and has no WearWise password to change — Google manages its sign-in. You can still sign out everywhere below.</p>
+      ) : (
+        <div>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Change your password here — no email round-trip needed. Every other device signed into your account is signed out; this one stays signed in.</p>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="change-password-current" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Current password</label>
+              <input id="change-password-current" {...FIELDS.changePassword.currentPassword} type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} autoComplete="current-password" placeholder="Current password"
+                className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+            </div>
+            <div>
+              <label htmlFor="change-password-new" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>New password</label>
+              <input id="change-password-new" {...FIELDS.changePassword.newPassword} type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" placeholder="At least 8 characters"
+                className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+            </div>
+          </div>
+          {pwError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{pwError}</p> : null}
+          <button type="button" disabled={change.isPending} onClick={submitChange} className="btn-lift mt-3 rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{change.isPending ? "Changing…" : "Change password"}</button>
+        </div>
+      )}
+      <div className="mt-5 border-t pt-4" style={{ borderColor: "var(--border)" }}>
+        <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}><span className="font-semibold" style={{ color: "var(--text)" }}>Sign out everywhere</span> — ends every session for this account on every device, including this one. Use it if you think someone else has your login.</p>
+        {outError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{outError}</p> : null}
+        {!confirmOut ? (
+          <button type="button" onClick={() => { setConfirmOut(true); setOutError(null); }} className="btn-lift mt-3 rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>Sign out everywhere…</button>
+        ) : (
+          <div className="anim-pop mt-3 flex flex-wrap gap-2">
+            <button type="button" disabled={outAll.isPending} onClick={() => outAll.mutate()} className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--danger)", color: "#fff" }}>{outAll.isPending ? "Signing out…" : "Yes, sign out everywhere"}</button>
+            <button type="button" onClick={() => setConfirmOut(false)} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Stay signed in</button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -5198,8 +5436,18 @@ function ProfileDataControls({ userId, toast, isDemo, isGoogle, accountEmail, on
   const [confirmAcct, setConfirmAcct] = useState(false);
   const [acctPassword, setAcctPassword] = useState("");
   const [acctError, setAcctError] = useState<string | null>(null);
+  /* Google-only accounts confirm deletion with a fresh emailed
+     code (audit H9) — requestDeleteAccountCode sends it; the code
+     input replaces the old type-your-email confirmation. */
+  const [deleteCode, setDeleteCode] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
+  const requestCode = useMutation({
+    mutationFn: async () => await aiService.requestDeleteAccountCode(userId),
+    onSuccess: () => { setCodeSent(true); setAcctError(null); toast(`Deletion code emailed to ${accountEmail} — it expires in 10 minutes.`); },
+    onError: (e) => setAcctError(authErrorMessage(e)),
+  });
   const deleteAccount = useMutation({
-    mutationFn: async () => await aiService.deleteAccount(userId, acctPassword),
+    mutationFn: async () => await aiService.deleteAccount(userId, isGoogle ? deleteCode : acctPassword, isGoogle ? deleteCode : undefined),
     onSuccess: (d) => {
       const r = d.report;
       onDeleted();
@@ -5246,22 +5494,27 @@ function ProfileDataControls({ userId, toast, isDemo, isGoogle, accountEmail, on
               <span className="font-bold">Delete your whole account — not just the data.</span> Your profile, every session, wardrobe and stored photos, saved outfits, analyses, feedback, wear logs, challenges, loans and runway plans are permanently removed, and this email can register again as a brand-new account. This cannot be undone.
             </p>
             <div className="mt-3">
-              <label htmlFor="delete-account-password" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>{isGoogle ? "Confirm by typing your account email" : "Confirm with your password"}</label>
+              <label htmlFor="delete-account-password" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>{isGoogle ? `Confirm with the code emailed to ${accountEmail}` : "Confirm with your password"}</label>
               {isGoogle ? (
-                <input id="delete-account-password" {...FIELDS.deleteAccount.password} type="email" value={acctPassword} onChange={(e) => setAcctPassword(e.target.value)}
-                  autoComplete="off" placeholder={accountEmail}
-                  className="w-full max-w-sm rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input id="delete-account-password" {...FIELDS.deleteAccount.code} type="text" inputMode="numeric" autoComplete="one-time-code" value={deleteCode} onChange={(e) => setDeleteCode(e.target.value)}
+                      placeholder="6-digit code"
+                      className="w-full max-w-[180px] rounded-xl border px-4 py-2.5 text-sm tracking-[0.3em]" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
+                    <button type="button" disabled={requestCode.isPending} onClick={() => requestCode.mutate()} className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--text)" }}>{requestCode.isPending ? "Sending…" : codeSent ? "Send a new code" : "Email me a deletion code"}</button>
+                  </div>
+                  <p className="mt-1.5 text-xs" style={{ color: "var(--faint)" }}>Your account signs in with Google and has no password, so deletion is confirmed with a one-time code emailed to your account address — it expires in 10 minutes.{codeSent ? " Code sent — check your inbox." : ""}</p>
+                </div>
               ) : (
                 <input id="delete-account-password" {...FIELDS.deleteAccount.password} type="password" value={acctPassword} onChange={(e) => setAcctPassword(e.target.value)}
                   autoComplete="current-password" placeholder="Your password"
                   className="w-full max-w-sm rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }} />
               )}
-              {isGoogle ? <p className="mt-1.5 text-xs" style={{ color: "var(--faint)" }}>Your account signs in with Google and has no password, so typing your email is the confirmation instead.</p> : null}
             </div>
             {acctError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{acctError}</p> : null}
             <div className="mt-3 flex flex-wrap gap-2">
-              <button type="button" disabled={deleteAccount.isPending || !acctPassword} onClick={() => deleteAccount.mutate()} className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--danger)", color: "#fff" }}>{deleteAccount.isPending ? "Deleting your account…" : "Yes, delete my account permanently"}</button>
-              <button type="button" onClick={() => { setConfirmAcct(false); setAcctPassword(""); setAcctError(null); }} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Keep my account</button>
+              <button type="button" disabled={deleteAccount.isPending || (isGoogle ? deleteCode.trim().length < 6 : !acctPassword)} onClick={() => deleteAccount.mutate()} className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--danger)", color: "#fff" }}>{deleteAccount.isPending ? "Deleting your account…" : "Yes, delete my account permanently"}</button>
+              <button type="button" onClick={() => { setConfirmAcct(false); setAcctPassword(""); setDeleteCode(""); setCodeSent(false); setAcctError(null); }} className="btn-lift rounded-full border px-5 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: "var(--text)" }}>Keep my account</button>
             </div>
           </div>
         ) : null}
@@ -5270,7 +5523,115 @@ function ProfileDataControls({ userId, toast, isDemo, isGoogle, accountEmail, on
   );
 }
 
-function Profile({ userId, name, email, authProvider, onLogout, toast }: { userId: number; name: string; email: string; authProvider?: string; onLogout: () => void; toast: (m: string) => void }) {
+/* Google link control (audit C1): google_sub used to be set-only.
+   This shows whether Google is linked to THIS account and offers
+   the per-account unlink. A Google-only account (no password) can't
+   unlink — the server refuses, since Google is its only way in. */
+function GoogleLinkControl({ userId, toast, googleLinked, isGoogleOnly, onUnlinked }: { userId: number; toast: (m: string) => void; googleLinked: boolean; isGoogleOnly: boolean; onUnlinked: () => void }) {
+  const [error, setError] = useState<string | null>(null);
+  const unlink = useMutation({
+    mutationFn: async () => await aiService.unlinkGoogle(userId),
+    onSuccess: () => { setError(null); onUnlinked(); toast("Google unlinked — “Continue with Google” no longer signs into this account."); },
+    onError: (e) => setError(authErrorMessage(e)),
+  });
+  return (
+    <div className="mt-4">
+      {googleLinked ? (
+        <>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+            <span className="font-bold" style={{ color: "var(--sage)" }}>● Google is linked to this account.</span>{" "}
+            {isGoogleOnly
+              ? "This account signs in only with Google, so the link can't be removed — unlinking would lock the account permanently."
+              : "“Continue with Google” signs you into this account. Unlinking removes that: Google sign-in will no longer reach this account (your password keeps working, and signing in with Google again later can re-link it)."}
+          </p>
+          {!isGoogleOnly ? (
+            <button type="button" disabled={unlink.isPending} onClick={() => unlink.mutate()} className="btn-lift mt-3 rounded-full border px-5 py-2.5 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--danger)" }}>
+              {unlink.isPending ? "Unlinking…" : "Unlink Google"}
+            </button>
+          ) : null}
+        </>
+      ) : (
+        <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Google isn't linked to this account. If Google sign-in is switched on, using “Continue with Google” with this account's email links it automatically.</p>
+      )}
+      {error ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{error}</p> : null}
+    </div>
+  );
+}
+
+/* Owner admin (audit C1): rendered only for the app owner — the
+   grievance contact setting and the global-config audit log. For
+   everyone else this returns nothing at all. */
+function OwnerAdmin({ userId, toast }: { userId: number; toast: (m: string) => void }) {
+  const qc = useQueryClient();
+  const status = useQuery({ queryKey: ["owner-status", userId], queryFn: () => aiService.getOwnerStatus(userId) });
+  const isOwnerUser = status.data?.isOwner === true;
+  const log = useQuery({ queryKey: ["config-audit-log", userId], queryFn: () => aiService.getConfigAuditLog(userId), enabled: isOwnerUser });
+  const grievance = useQuery({ queryKey: ["grievance-contact"], queryFn: () => api.getGrievanceContact({}) });
+  const [gEmail, setGEmail] = useState("");
+  const [hydrated, setHydrated] = useState(false);
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    if (!hydrated && grievance.data && !grievance.data.isPlaceholder) {
+      setGEmail(grievance.data.email);
+      setHydrated(true);
+    }
+  }, [grievance.data, hydrated]);
+  const save = useMutation({
+    mutationFn: async () => await aiService.saveGrievanceContact(userId, gEmail.trim(), pw),
+    onSuccess: () => { setPw(""); setErr(null); qc.invalidateQueries({ queryKey: ["grievance-contact"] }); qc.invalidateQueries({ queryKey: ["config-audit-log", userId] }); toast("Grievance contact saved — the Privacy Policy now shows it."); },
+    onError: (e) => setErr(authErrorMessage(e)),
+  });
+  if (!isOwnerUser) return null;
+  const inputCls = "w-full rounded-xl border px-4 py-2.5 text-sm";
+  const inputStyle = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
+  return (
+    <>
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Grievance contact">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Owner — Grievance Officer Contact</h2>
+        <p className="mt-3 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+          Shown on the Privacy Policy page as the contact for data requests and complaints (a DPDP Act requirement).{" "}
+          {grievance.data?.isPlaceholder
+            ? <span style={{ color: "var(--danger)" }}>Right now the page shows a placeholder address ({grievance.data.email}) that is not a monitored inbox — set the real one here.</span>
+            : <>Currently shown: <span style={{ color: "var(--text)" }}>{grievance.data?.email}</span></>}
+        </p>
+        <div className="mt-3 max-w-sm">
+          <label htmlFor="grievance-email" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Grievance contact email</label>
+          <input id="grievance-email" type="email" value={gEmail} onChange={(e) => setGEmail(e.target.value)} placeholder="grievance@your-domain.in" autoComplete="off" className={inputCls} style={inputStyle} />
+        </div>
+        <OwnerConfirmPassword id="grievance-confirm-password" value={pw} onChange={setPw} />
+        {err ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{err}</p> : null}
+        <button type="button" disabled={save.isPending} onClick={() => {
+          if (!gEmail.trim()) { setErr("Enter the grievance contact email first."); return; }
+          if (!pw) { setErr("Enter your account password to confirm — this is an app-wide setting."); return; }
+          setErr(null); save.mutate();
+        }} className="btn-lift mt-3 rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+          {save.isPending ? "Saving…" : "Save grievance contact"}
+        </button>
+      </section>
+
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Configuration audit log">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Owner — Configuration Audit Log</h2>
+        <p className="mt-3 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Every change to the app's global settings (provider keys, sign-in, grievance contact), recorded server-side with who made it and when. Secret values are never logged.</p>
+        {log.isPending ? <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>Loading the log…</p>
+          : (log.data?.entries.length ?? 0) === 0 ? (
+            <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>No configuration changes recorded yet.</p>
+          ) : (
+            <ul className="mt-4 grid gap-2.5">
+              {log.data!.entries.map((e) => (
+                <li key={e.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 rounded-2xl border px-4 py-3" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
+                  <span className="text-sm" style={{ color: "var(--text)" }}>{e.change} <span style={{ color: "var(--dim)" }}>— by {e.actorEmail}</span></span>
+                  <time className="text-xs" style={{ color: "var(--faint)" }} dateTime={e.createdAt}>{new Date(e.createdAt).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" })}</time>
+                </li>
+              ))}
+            </ul>
+          )}
+      </section>
+    </>
+  );
+}
+
+function Profile({ userId, name, email, authProvider, googleLinked, onGoogleUnlinked, onLogout, toast }: { userId: number; name: string; email: string; authProvider?: string; googleLinked: boolean; onGoogleUnlinked: () => void; onLogout: () => void; toast: (m: string) => void }) {
   const [dnaRound, setDnaRound] = useState(0);
   const dna = useQuery({ queryKey: ["dna", userId, dnaRound], queryFn: () => api.getStyleProfile({ userId }) });
   const insights = useInsights(userId);
@@ -5371,6 +5732,18 @@ function Profile({ userId, name, email, authProvider, onLogout, toast }: { userI
         <EmailSettings userId={userId} toast={toast} />
       </section>
 
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Google account link">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Your Account — Google Link</h2>
+        <GoogleLinkControl userId={userId} toast={toast} googleLinked={googleLinked} isGoogleOnly={authProvider === "google"} onUnlinked={onGoogleUnlinked} />
+      </section>
+
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Account security">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Your Account — Password &amp; Sessions</h2>
+        <AccountSecurity userId={userId} isDemo={email === "satyajeet@demo.wearwise"} isGoogle={authProvider === "google"} onSignedOutEverywhere={onLogout} toast={toast} />
+      </section>
+
+      <OwnerAdmin userId={userId} toast={toast} />
+
       <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Your data controls">
         <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Your Data — Export, Reset, Delete</h2>
         <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Your wardrobe is private to your account. Export it any time, reset the demo to its initial state, permanently delete everything wardrobe-related — or delete the account itself.</p>
@@ -5390,6 +5763,141 @@ function Profile({ userId, name, email, authProvider, onLogout, toast }: { userI
 }
 
 /* ------------------------------------------------------------------ */
+/* Legal pages — Privacy Policy + Terms of Service (audit C2)          */
+/*                                                                     */
+/* Real in-app pages, linked from the footer and from the signup       */
+/* consent checkbox — they replace the old footer toast buttons.       */
+/* The Privacy Policy is written for Indian users under the Digital    */
+/* Personal Data Protection Act, 2023 (DPDP Act). The grievance        */
+/* contact is server-side config: until the app owner sets a real      */
+/* monitored inbox, the address shown is a placeholder and the page    */
+/* says so next to it.                                                 */
+/* ------------------------------------------------------------------ */
+
+function LegalSection({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="mt-8">
+      <h2 className="font-display text-2xl font-medium" style={{ color: "var(--text)" }}>{title}</h2>
+      <div className="mt-3 grid gap-3 text-[15px] leading-relaxed" style={{ color: "var(--dim)" }}>{children}</div>
+    </section>
+  );
+}
+
+function PrivacyPolicyPage({ email, isPlaceholder }: { email: string; isPlaceholder: boolean }) {
+  return (
+    <div className="mx-auto max-w-3xl px-5 py-10 md:py-14">
+      <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Your data, in plain language</p>
+      <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>Privacy Policy</h1>
+      <p className="mt-3 text-sm" style={{ color: "var(--faint)" }}>Last updated: 3 December 2026 · Applies to the WearWise (Vesh) app and website.</p>
+
+      <LegalSection title="Who we are">
+        <p>WearWise (also called Vesh) is a wardrobe and styling app made in India. In the language of India's Digital Personal Data Protection Act, 2023 (the "DPDP Act"), you are the <strong style={{ color: "var(--text)" }}>Data Principal</strong> and we are the <strong style={{ color: "var(--text)" }}>Data Fiduciary</strong> for the personal data you give us. This policy explains what we collect, why, who else touches it, and the rights you have over it.</p>
+      </LegalSection>
+
+      <LegalSection title="What we collect, and why">
+        <p><strong style={{ color: "var(--text)" }}>Account data</strong> — your name and email address, and a securely hashed password (we store a PBKDF2 hash, never your actual password). Purpose: to create and secure your account, sign you in, and email you verification and password-reset codes. If you sign in with Google, Google verifies your identity and sends us your name, email address and a Google account identifier — we never see your Google password.</p>
+        <p><strong style={{ color: "var(--text)" }}>Wardrobe data</strong> — the clothing pieces you add: names, brands, colours, prices, and any photos of your clothes that you upload. Purpose: to build your digital wardrobe and generate outfits from it. Uploaded photos are stored against your account only, and are served back only to your signed-in session.</p>
+        <p><strong style={{ color: "var(--text)" }}>Style and usage data</strong> — your outfit ratings and feedback, wear logs (what you wore, when, and the occasion/audience/location notes you choose to add), saved outfits, purchase checks and challenge progress. Purpose: to power Style DNA, Repeat Radar, cost-per-wear and the other features that learn from your actual wardrobe and wear history.</p>
+        <p><strong style={{ color: "var(--text)" }}>Weather location</strong> — the app currently reads weather for Pune from Open-Meteo to dress you for the day. Only the city-level location is used for the weather lookup; we do not track your precise location.</p>
+        <p>We do not sell your personal data. We do not use it for advertising. We collect only what the features above need.</p>
+      </LegalSection>
+
+      <LegalSection title="Who else processes your data">
+        <p>We use a small number of service providers (Data Processors), each receiving only what its job needs:</p>
+        <p><strong style={{ color: "var(--text)" }}>Google Gemini</strong> — when the AI scan is switched on by the app owner, a photo you upload for scanning is sent to Google's Gemini vision service so it can read the garment's category, colour, pattern, material, style, fit and season. Without that key, photos are not sent to Google at all — the scan is an on-device starting guess you review and edit.</p>
+        <p><strong style={{ color: "var(--text)" }}>Google (sign-in)</strong> — if you use "Continue with Google", Google verifies your identity and returns your name, email address and a Google account identifier to us.</p>
+        <p><strong style={{ color: "var(--text)" }}>Resend and Gmail</strong> — verification and password-reset codes are emailed to you. On the hosted app the email is sent through the operator's Gmail account; on a standalone deployment it is sent through Resend. The email contains your name, email address and the one-time code — nothing about your wardrobe.</p>
+        <p><strong style={{ color: "var(--text)" }}>Open-Meteo</strong> — weather lookups send the city (Pune) and the dates being forecast. No account data is sent.</p>
+      </LegalSection>
+
+      <LegalSection title="Data leaving India">
+        <p>Some of the processors above (Google, Resend) may process and store data on servers outside India. By using the features that rely on them — the Gemini scan, Google sign-in, and emailed codes — you understand that the specific data listed above may be transferred outside India for that purpose. We will restrict transfers if the Government of India notifies countries to which transfers are not permitted under the DPDP Act.</p>
+      </LegalSection>
+
+      <LegalSection title="Your rights under the DPDP Act">
+        <p><strong style={{ color: "var(--text)" }}>Access</strong> — you can see everything we hold about you in the app, and download it any time from Profile → Your Data → Export My Data (JSON).</p>
+        <p><strong style={{ color: "var(--text)" }}>Correction</strong> — wardrobe pieces, photos and profile details are editable in the app; fix anything that's wrong and the change takes effect immediately.</p>
+        <p><strong style={{ color: "var(--text)" }}>Erasure</strong> — Profile → Your Data lets you delete all your wardrobe data, or delete your whole account permanently. Deleting your account removes your profile, sessions, wardrobe, stored photos, outfits, analyses, feedback, wear logs and every other record tied to your account, and the app reports exactly what was deleted.</p>
+        <p><strong style={{ color: "var(--text)" }}>Withdraw consent</strong> — you can stop using the app and delete your account at any time; that is a complete withdrawal. Optional processing stops the moment you remove the data it uses (for example, deleting a photo removes it from storage and from any feature that used it).</p>
+        <p><strong style={{ color: "var(--text)" }}>Grievance redressal</strong> — if you have a complaint or a data request we haven't answered, contact our Grievance Officer (below). You also have the right to complain to the Data Protection Board of India.</p>
+      </LegalSection>
+
+      <LegalSection title="How long we keep data">
+        <p>We keep your account data for as long as your account exists. Verification and password-reset codes expire in 10 minutes and are deleted when used. Sign-in sessions last 30 days. When you delete your data or your account, the records described above are permanently removed at that moment — there is no hidden retention period afterwards. If you stop using the app without deleting your account, your data remains stored so your wardrobe is there when you return; you can delete it at any time.</p>
+      </LegalSection>
+
+      <LegalSection title="Children's data">
+        <p>WearWise is for users aged <strong style={{ color: "var(--text)" }}>18 and over</strong>. Signup asks you to confirm you are 18+, and we do not knowingly collect data from anyone under 18. If you believe a child has created an account, contact the Grievance Officer and we will delete it.</p>
+      </LegalSection>
+
+      <LegalSection title="Security">
+        <p>Passwords are hashed with PBKDF2 (210,000 iterations) and never stored or shown in plain text. Sessions use random tokens whose hashes only are stored server-side, every request is checked against your session, and sign-in, reset and verification attempts are rate-limited. The app's global provider keys are managed only by the app owner, are stored server-side only, and are never returned to any client. No system is perfectly secure — if you believe your account has been compromised, reset your password and contact us.</p>
+      </LegalSection>
+
+      <LegalSection title="Grievance Officer & contact">
+        <p>
+          Grievance Officer — WearWise (Vesh). For any data request, correction, erasure, or complaint under the DPDP Act, email{" "}
+          <a href={`mailto:${email}`} className="font-semibold underline underline-offset-2" style={{ color: "var(--accent)" }}>{email}</a>.
+          We aim to acknowledge within 48 hours and resolve within 30 days.
+        </p>
+        {isPlaceholder ? (
+          <p className="rounded-2xl border px-4 py-3 text-sm" style={{ borderColor: "var(--accent)", background: "var(--surface-2)", color: "var(--text)" }} role="note">
+            Please note: this contact address is a placeholder. The app owner is replacing it with the Grievance Officer's real, monitored inbox before public launch — if your email bounces, that is why, and the in-app data controls (export and delete, above) work right now regardless.
+          </p>
+        ) : null}
+        <p>This policy is governed by the laws of <strong style={{ color: "var(--text)" }}>India</strong>, and disputes are subject to the jurisdiction of the courts of Pune, Maharashtra. If this policy changes in a way that affects your data, we will update this page and the "last updated" date before the change takes effect.</p>
+      </LegalSection>
+    </div>
+  );
+}
+
+function TermsPage() {
+  return (
+    <div className="mx-auto max-w-3xl px-5 py-10 md:py-14">
+      <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>The agreement, in plain language</p>
+      <h1 className="font-display mt-2 text-4xl font-medium md:text-5xl" style={{ color: "var(--text)" }}>Terms of Service</h1>
+      <p className="mt-3 text-sm" style={{ color: "var(--faint)" }}>Last updated: 3 December 2026 · By creating an account you agree to these terms.</p>
+
+      <LegalSection title="What WearWise is">
+        <p>WearWise (Vesh) is a digital wardrobe and styling assistant: you add the clothes you own, and the app plans outfits from them, tracks wears and cost-per-wear, checks potential purchases against your wardrobe, and offers related features (packing lists, challenges, weather-based suggestions). It is a styling tool for personal, non-commercial use.</p>
+      </LegalSection>
+
+      <LegalSection title="Your account">
+        <p>You must be 18 or older to create an account. Your account is verified by email before it can be used. Keep your password to yourself — you are responsible for activity under your account. The one-tap demo account is shared and passwordless by design; anything saved to it can be seen or reset by anyone using the demo, so don't put personal data in it.</p>
+      </LegalSection>
+
+      <LegalSection title="Acceptable use">
+        <p>Don't use WearWise to break the law, infringe anyone's rights, upload content you don't have the right to use, attempt to access another person's account or data, probe or overload the service, or misrepresent the app's suggestions as someone else's professional advice. We may suspend or remove accounts that do.</p>
+      </LegalSection>
+
+      <LegalSection title="Your content — your photos stay yours">
+        <p>The clothing photos and other content you upload remain <strong style={{ color: "var(--text)" }}>yours</strong>. You give us only the permission needed to run the service: to store your photos, show them back to you, and process them for the features you use (for example, sending a photo to the scan service when the AI scan is on). We claim no ownership of your content and use it for nothing else. Deleting a photo removes it from storage; deleting your account removes all of your content with it.</p>
+      </LegalSection>
+
+      <LegalSection title="Honest labels — how the smart features work">
+        <p>We label the app's intelligence honestly, in the app and here. Outfit suggestions, scores and verdicts are computed by WearWise's own scoring and matching engines from your wardrobe data, and each shows its reasons. The upload scan reads a photo with Google Gemini vision <em>when the app owner has switched that on</em>; otherwise it is a labelled starting guess (colour measured from the photo's pixels, the rest from the filename) that you review and correct before anything is saved — it is never presented as certain. Weather shown in the app is live data from Open-Meteo, labelled with its fetch time; if live weather can't be reached, the app shows a clearly labelled demo reading instead. Money figures such as cost-per-wear, "dead stock" values and No-Buy savings are <strong style={{ color: "var(--text)" }}>estimates</strong> computed from the prices and logs you provided — they are not valuations, quotes or financial advice.</p>
+      </LegalSection>
+
+      <LegalSection title="Brands, prices and retailer links">
+        <p>The catalogue shows real products from real brands (such as Nike, Levi's, H&M and Manyavar) to illustrate pieces and prices. All brand names, logos and product names are <strong style={{ color: "var(--text)" }}>trademarks of their respective owners</strong>; WearWise is not affiliated with, sponsored or endorsed by them unless we say so. Prices are Indian MRP figures checked in November 2026 (the catalogue states the check date where prices are shown) and can change or go out of stock at the retailer. Where a retailer link is provided, your purchase is with that retailer under their terms — WearWise does not sell the products, take payment for them, or guarantee their availability. The links are plain links to the retailer's product page: they carry no affiliate code, and WearWise earns no commission or fee when you follow one or buy.</p>
+      </LegalSection>
+
+      <LegalSection title="Styling guidance, not professional advice">
+        <p>Outfit suggestions are styling guidance from an algorithm working on your wardrobe data. They are not professional advice of any kind — not fashion consultancy, not financial advice, not a guarantee that an outfit suits a particular occasion or dress code. Final decisions about what to wear and what to buy are yours.</p>
+      </LegalSection>
+
+      <LegalSection title="Availability and changes">
+        <p>We work to keep WearWise available and correct, but the service is provided "as is" without warranties: features may change, weather and price data come from third parties and may be wrong or stale, and the app may be unavailable at times. We may update these terms; material changes will update the date at the top of this page, and continuing to use the app after a change means you accept the updated terms.</p>
+      </LegalSection>
+
+      <LegalSection title="Governing law">
+        <p>These terms are governed by the laws of <strong style={{ color: "var(--text)" }}>India</strong>, and disputes are subject to the jurisdiction of the courts of Pune, Maharashtra. For privacy questions and data requests, see the Privacy Policy and its Grievance Officer contact.</p>
+      </LegalSection>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Root                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -5402,7 +5910,7 @@ const FEATURE_NAV: Array<[View, string]> = [
   ["edge", "Unique Edge"], ["intelligence", "Intelligence"],
 ];
 
-type SessionUser = { id: number; name: string; email: string; authProvider?: string };
+type SessionUser = { id: number; name: string; email: string; authProvider?: string; googleLinked?: boolean };
 
 function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: SessionUser | null) => void }) {
   const qc = useQueryClient();
@@ -5439,11 +5947,33 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     toast(d.seeded ? "Welcome to WearWise — your real branded wardrobe is ready ✦" : d.needsRealUpgrade ? "Welcome back — tap the banner to switch to real branded clothes ✦" : "Welcome back ✦");
   };
   const loginMut = useMutation({
-    mutationFn: async (a: AuthSubmit) => (a.mode === "register"
-      ? await api.register({ name: a.name, email: a.email, password: a.password })
-      : await api.login({ email: a.email, password: a.password })),
+    mutationFn: async (a: AuthSubmit) => await api.login({ email: a.email, password: a.password }),
     onSuccess: handleAuthSuccess,
     onError: (e) => setAuthError(authErrorMessage(e)),
+  });
+  /* Registration (audit H4): the server creates the account
+     unverified and emails a code — success here only means "check
+     your email", never a session. The modal advances to its verify
+     view on registerStage; verifyEmail is what signs the user in. */
+  const [registerStage, setRegisterStage] = useState<"none" | "sent">("none");
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const registerMut = useMutation({
+    mutationFn: async (a: AuthSubmit) => await api.register({
+      name: a.name, email: a.email, password: a.password,
+      consent: a.consent ?? false, ageConfirmed: a.ageConfirmed ?? false,
+    }),
+    onSuccess: () => { setAuthError(null); setVerifyError(null); setRegisterStage("sent"); },
+    onError: (e) => setAuthError(authErrorMessage(e)),
+  });
+  const verifyMut = useMutation({
+    mutationFn: async (a: { email: string; code: string }) => await api.verifyEmail(a),
+    onSuccess: (d) => { setRegisterStage("none"); handleAuthSuccess(d); },
+    onError: (e) => setVerifyError(authErrorMessage(e)),
+  });
+  const resendCodeMut = useMutation({
+    mutationFn: async (email: string) => await api.resendVerificationCode({ email }),
+    onSuccess: () => { setVerifyError(null); toast("If that email still needs verifying, a fresh code is on its way ✉"); },
+    onError: (e) => setVerifyError(authErrorMessage(e)),
   });
   const demoMut = useMutation({
     mutationFn: async () => await api.demoLogin({}),
@@ -5473,6 +6003,9 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
      own sign-in page; Google returns to this same page with a code
      the effect below hands to the server to exchange and verify. */
   const googleStatus = useQuery({ queryKey: ["google-auth-status"], queryFn: () => api.getGoogleAuthStatus({}) });
+  /* The grievance contact for the Privacy Policy page — public
+     server-side config (owner-set, placeholder until then). */
+  const grievanceQ = useQuery({ queryKey: ["grievance-contact"], queryFn: () => api.getGrievanceContact({}) });
   const googleStartMut = useMutation({
     mutationFn: async () => await api.startGoogleAuth({}),
     onSuccess: (d) => { window.location.href = d.url; },
@@ -5540,7 +6073,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
       {/* ---------- Header ---------- */}
       <header className="fixed inset-x-0 top-0 z-[60] pt-safe" style={{
-        background: scrolled || view !== "home" ? "color-mix(in srgb, var(--bg) 82%, transparent)" : "transparent",
+        background: scrolled || view !== "home" ? "color-mix(in srgb, var(--bg) 96%, transparent)" : "transparent",
         backdropFilter: scrolled || view !== "home" ? "blur(16px)" : "none",
         borderBottom: scrolled ? "1px solid var(--border)" : "1px solid transparent",
         transition: "background .35s, border-color .35s",
@@ -5608,7 +6141,9 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
         {user && view === "edge" ? <UniqueEdge userId={user.id} go={go} toast={toast} /> : null}
         {user && view === "intelligence" ? <Intelligence userId={user.id} go={go} toast={toast} /> : null}
         {view === "brands" ? <Brands userId={user?.id ?? null} go={go} /> : null}
-        {user && view === "profile" ? <Profile userId={user.id} name={user.name} email={user.email} authProvider={user.authProvider} onLogout={logout} toast={toast} /> : null}
+        {view === "privacy" ? <PrivacyPolicyPage email={grievanceQ.data?.email ?? "grievance@vesh.in"} isPlaceholder={grievanceQ.data?.isPlaceholder ?? true} /> : null}
+        {view === "terms" ? <TermsPage /> : null}
+        {user && view === "profile" ? <Profile userId={user.id} name={user.name} email={user.email} authProvider={user.authProvider} googleLinked={user.googleLinked ?? false} onGoogleUnlinked={() => { const next = { ...user, googleLinked: false }; setUser(next); safeStore.set("ww-user", JSON.stringify(next)); }} onLogout={logout} toast={toast} /> : null}
         {!user && APP_VIEWS.includes(view) ? (
           <div className="mx-auto max-w-md px-5 py-20 text-center">
             <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Log in to open your wardrobe.</p>
@@ -5639,8 +6174,8 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
             <p className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Company</p>
             <ul className="mt-3 grid gap-2 text-sm">
               <li><button type="button" onClick={() => { setView("home"); setTimeout(() => document.querySelector("#how")?.scrollIntoView({ behavior: "smooth" }), 60); }} className="btn-lift font-medium" style={{ color: "var(--text)" }}>About</button></li>
-              <li><button type="button" onClick={() => toast("Privacy: your wardrobe data lives in your WearWise account and is never sold.")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Privacy</button></li>
-              <li><button type="button" onClick={() => toast("Terms: WearWise is a styling assistant — final fashion decisions are gloriously yours.")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Terms</button></li>
+              <li><button type="button" onClick={() => setView("privacy")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Privacy Policy</button></li>
+              <li><button type="button" onClick={() => setView("terms")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Terms of Service</button></li>
             </ul>
             <div className="mt-5 flex gap-2" aria-label="Social links">
               {[["Instagram", "◎"], ["X", "𝕏"], ["YouTube", "▷"]].map(([label, glyph]) => (
@@ -5672,10 +6207,14 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
       </nav>
 
       {user ? <AskWearWise userId={user.id} go={go} toast={toast} /> : null}
-      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); }} busy={loginMut.isPending || demoMut.isPending} error={authError}
-        onLogin={(a) => loginMut.mutate(a)} onDemo={() => demoMut.mutate()}
+      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); setRegisterStage("none"); setVerifyError(null); }} busy={loginMut.isPending || demoMut.isPending || registerMut.isPending} error={authError}
+        onLogin={(a) => loginMut.mutate(a)} onRegister={(a) => registerMut.mutate(a)} onDemo={() => demoMut.mutate()}
         onForgot={(email) => forgotMut.mutate(email)} onReset={(a) => resetMut.mutate(a)}
         resetBusy={forgotMut.isPending || resetMut.isPending} resetError={resetError} resetStage={resetStage}
+        registerStage={registerStage}
+        onVerify={(a) => verifyMut.mutate(a)} verifyBusy={verifyMut.isPending} verifyError={verifyError}
+        onResendCode={(email) => resendCodeMut.mutate(email)} resendBusy={resendCodeMut.isPending}
+        onShowLegal={(page) => { setAuthOpen(false); setView(page); }}
         onGoogle={() => googleStartMut.mutate()} googleConfigured={googleStatus.data?.configured ?? null}
         googleBusy={googleStartMut.isPending || googleCallbackMut.isPending} />
       <Toast msg={toastMsg} />

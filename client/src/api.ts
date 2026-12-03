@@ -24,7 +24,7 @@ const rawApi = createActionClient<typeof Actions>();
 /* ------------------------------------------------------------------ */
 
 const TOKEN_KEY = "ww-session";
-const AUTH_ACTIONS = new Set(["login", "register", "demoLogin", "getSession", "requestPasswordReset", "resetPassword", "getGoogleAuthStatus", "startGoogleAuth", "googleSignIn"]);
+const AUTH_ACTIONS = new Set(["login", "register", "demoLogin", "getSession", "requestPasswordReset", "resetPassword", "getGoogleAuthStatus", "startGoogleAuth", "googleSignIn", "verifyEmail", "resendVerificationCode", "getGrievanceContact"]);
 
 let sessionToken: string | null = (() => {
   try { return window.localStorage.getItem(TOKEN_KEY); } catch { return null; }

@@ -21,6 +21,16 @@ export const profiles = sqliteTable("profiles", {
      refused, so a recycled email at Google can't take the account
      over. Null = Google not linked. */
   googleSub: text("google_sub"),
+  /* Email verification (migration 0015): 1 = the account's email is
+     verified (or predates verification — the migration defaults
+     existing rows to 1, and Google-created accounts are verified by
+     Google itself). New password registrations insert 0 and cannot
+     sign in until verifyEmail redeems the emailed code. */
+  emailVerified: integer("email_verified").notNull().default(1),
+  /* Consent record (migration 0015): when this account accepted the
+     Terms of Service + Privacy Policy and confirmed it is 18+ at
+     signup. Null for accounts created before consent was recorded. */
+  consentAt: integer("consent_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -92,7 +102,17 @@ export const resetAttempts = sqliteTable("reset_attempts", {
    credentials ("google_oauth_client_id" / "google_oauth_client_
    secret" / "google_oauth_redirect_uri"), and the Resend
    credentials for standalone password-reset email
-   ("resend_api_key" / "resend_from_address"). Secrets are stored only
+   ("resend_api_key" / "resend_from_address"), the app owner's user
+   id ("owner_user_id", migration 0015 — the first non-demo password
+   account; only that account may change the secrets above) and the
+   grievance officer's public contact email ("grievance_email",
+   migration 0015; a clearly-marked placeholder until the owner sets
+   a real one). Migration 0016's next-tier fixes add non-secret
+   counters in the same table: password-reset request windows
+   ("resetreq:<email>"), the Google flow-start window
+   ("googleauth:starts"), and per-account Gemini vision usage
+   ("visionday:<userId>:<date>" / "visionlast:<userId>") — all
+   small values, pruned by the janitor. Secrets are stored only
    here, are never returned by any action (settings actions report
    only whether one is configured; the OAuth client ID — public by
    design in OAuth — is the one value a settings action may show),
@@ -117,6 +137,69 @@ export const googleOauthStates = sqliteTable("google_oauth_states", {
   nonce: text("nonce").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/* Email verification at registration (migration 0015): one live
+   verification code per email, exactly the password-reset shape —
+   only the SHA-256 hash of the 6-digit code is stored, codes expire
+   after 10 minutes, are deleted on use (single-use), and `delivery`
+   records how the send went (same vocabulary as password_resets).
+   The account row exists from registration but stays unusable
+   (profiles.email_verified = 0, login refuses generically) until
+   the code is redeemed. */
+export const emailVerifications = sqliteTable("email_verifications", {
+  email: text("email").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  delivery: text("delivery").notNull().default("queued"),
+});
+
+/* Account-deletion confirmation codes for Google-only accounts
+   (migration 0016, audit H9): a Google-only account has no password
+   to confirm deletion with, and typing its own email was too weak
+   (the address is shown in its own Profile). Instead a fresh
+   6-digit code is emailed to the account address — same shape and
+   rules as password_resets / email_verifications (only the SHA-256
+   hash stored, 10-minute expiry, single-use, `delivery` records how
+   the send went). It lives in its OWN table so a deletion code can
+   never be redeemed as a password-reset or verification code. */
+export const deleteCodes = sqliteTable("delete_codes", {
+  email: text("email").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  delivery: text("delivery").notNull().default("queued"),
+});
+
+/* Registration + verification throttling (migration 0015): one row
+   per throttle key. Keys are "reg:<email>" (registration attempts
+   per email), "verify:<email>" (failed verification-code entries
+   per email) and "reg:global" (a server-wide registration cap —
+   the action runtime exposes no client IP, so the per-IP dimension
+   is enforced as this global bucket plus the per-email lock; see
+   ARCHITECTURE.md). Same rule as login_attempts: 5 failures inside
+   15 minutes locks the key for 15 minutes (the global bucket uses a
+   higher cap, set in actions.ts). */
+export const registerAttempts = sqliteTable("register_attempts", {
+  key: text("key").primaryKey(),
+  failedCount: integer("failed_count").notNull().default(0),
+  lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }).notNull(),
+  lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
+});
+
+/* Owner config audit log (migration 0015): one row per change to
+   the app's global configuration (provider secrets, grievance
+   contact) — who made it, what changed, when. Written only by the
+   owner-gated settings actions; readable only by the owner
+   (getConfigAuditLog). Secret VALUES are never logged — only the
+   fact and kind of the change. */
+export const configAuditLog = sqliteTable("config_audit_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actorUserId: integer("actor_user_id").notNull(),
+  actorEmail: text("actor_email").notNull(),
+  change: text("change").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 export const wardrobeItems = sqliteTable("wardrobe_items", {

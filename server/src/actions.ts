@@ -954,6 +954,76 @@ async function geminiVisionDetect(
   }
 }
 
+/* One real vision read of a WORN outfit (Snap & Style, audit H5):
+   scores the photographed look itself — colour, fit, occasion and
+   style — with a short written read of what's in the photo. Returns
+   null when the provider can't be reached or answers unusably; the
+   caller then falls back to the honestly-labelled sample/style
+   score. Scores are clamped to the same band the sample score uses
+   so neither path can produce a nonsense number. */
+async function geminiOutfitScore(
+  apiKey: string, bytes: Uint8Array, contentType: string,
+): Promise<{ breakdown: Array<{ label: string; score: number }>; analysis: string } | null> {
+  const prompt = [
+    "You are the outfit scorer for a wardrobe app in India. Look at the photo of the outfit the person is wearing and score the LOOK in the photo.",
+    "Respond with JSON only, using exactly these fields:",
+    "colorScore (integer 0-100: how well the colours in the outfit work together),",
+    "fitScore (integer 0-100: how the fit and proportions read),",
+    "occasionScore (integer 0-100: how well the outfit suits everyday occasions like college, work or going out),",
+    "styleScore (integer 0-100: how considered and cohesive the styling is),",
+    "analysis (one or two short sentences about THIS outfit in the photo — its colours, fit and one thing that would improve it; refer only to what is visible in the photo, never invent garments, brands or text that are not there).",
+  ].join(" ");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25_000);
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: contentType, data: bytesToB64(bytes) } },
+          ],
+        }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
+      }),
+    });
+    if (!res.ok) return null;
+    const j = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const text = (j.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+    if (!text) return null;
+    let raw: Record<string, unknown>;
+    try {
+      raw = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")) as Record<string, unknown>;
+    } catch { return null; }
+    const clampScore = (v: unknown): number | null =>
+      typeof v === "number" && Number.isFinite(v) ? Math.max(35, Math.min(98, Math.round(v))) : null;
+    const color = clampScore(raw.colorScore);
+    const fit = clampScore(raw.fitScore);
+    const occasion = clampScore(raw.occasionScore);
+    const style = clampScore(raw.styleScore);
+    const analysis = typeof raw.analysis === "string" ? raw.analysis.trim().slice(0, 400) : "";
+    if (color === null || fit === null || occasion === null || style === null || !analysis) return null;
+    return {
+      breakdown: [
+        { label: "Color", score: color },
+        { label: "Fit", score: fit },
+        { label: "Occasion", score: occasion },
+        { label: "Style", score: style },
+      ],
+      analysis,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* Colour Season profiling: each wardrobe colour carries an undertone
    (warm / cool / neutral) and a depth (light / deep). The season is the
    weighted centre of the colours the user actually owns and wears —
@@ -1449,7 +1519,20 @@ const profileSchema = z.object({
      accounts an email-typed account-deletion confirmation instead
      of a password they don't have). */
   authProvider: z.string(),
+  /* Whether a Google account is linked to this one (google_sub is
+     set). A boolean only — the sub itself never leaves the server.
+     The client uses it to offer "Unlink Google" in Profile. */
+  googleLinked: z.boolean(),
 });
+
+/* Every place that returns a profile to the client builds it here,
+   so the shape (and the googleLinked derivation) can't drift. */
+function profileOut(p: typeof schema.profiles.$inferSelect): z.infer<typeof profileSchema> {
+  return {
+    id: p.id, name: p.name, email: p.email,
+    authProvider: p.authProvider, googleLinked: Boolean(p.googleSub),
+  };
+}
 
 /* ------------------------------------------------------------------ */
 /* Production auth — passwords + server-side sessions                  */
@@ -1626,6 +1709,371 @@ async function recordResetFailure(db: Db, email: string): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ */
+/* App owner + global-config lockdown (audit C1, migration 0015)       */
+/*                                                                     */
+/* The provider secrets in app_settings (Gemini key, Google OAuth      */
+/* client, Resend key) are GLOBAL — one set serves every account —     */
+/* so letting any signed-in user change them let anyone (including     */
+/* the passwordless shared demo account) hijack Google sign-in,        */
+/* intercept reset codes, or reroute scan photos. Now exactly one      */
+/* account owns them: the first non-demo password account on the       */
+/* server. Its user id is recorded in app_settings ("owner_user_id");  */
+/* on an install that predates ownership, the earliest existing        */
+/* password account is adopted as owner the first time ownership is    */
+/* consulted, and on a fresh install the first password account to     */
+/* register claims it (register calls claimOwnershipIfFree). The       */
+/* demo account can never be owner. Every save/remove of a global      */
+/* secret additionally requires the owner to re-enter their account    */
+/* password (the deleteAccount confirmation pattern), and every        */
+/* change is written to config_audit_log. Non-owners can still READ    */
+/* configured/not-configured state (the settings GETs), never values.  */
+/* ------------------------------------------------------------------ */
+
+const OWNER_SETTING = "owner_user_id";
+const OWNER_ONLY_MESSAGE = "Only the app owner can change these settings — they're app-wide, so they're locked to the owner's account.";
+const OWNER_PASSWORD_MESSAGE = "Incorrect password — settings not changed. Re-enter the app owner's account password to confirm.";
+
+/* Who owns the global config, or null when no password account
+   exists yet. A stored owner id wins; otherwise the earliest
+   non-demo password account is adopted and recorded, so an existing
+   install gains an owner without any manual step. A stored id whose
+   account has since been deleted falls through to re-adoption. */
+async function getOwnerId(db: Db): Promise<number | null> {
+  const stored = await getSetting(db, OWNER_SETTING);
+  if (stored) {
+    const id = Number(stored);
+    if (Number.isInteger(id) && id > 0) {
+      const rows = await db.select({ id: schema.profiles.id }).from(schema.profiles)
+        .where(eq(schema.profiles.id, id)).limit(1);
+      if (rows[0]) return id;
+    }
+  }
+  const candidates = await db.select({ id: schema.profiles.id }).from(schema.profiles)
+    .where(and(
+      ne(schema.profiles.email, DEMO_EMAIL),
+      ne(schema.profiles.authProvider, "demo"),
+      sql`${schema.profiles.passwordHash} is not null`,
+    ))
+    .orderBy(schema.profiles.id)
+    .limit(1);
+  const first = candidates[0];
+  if (!first) return null;
+  await setSetting(db, OWNER_SETTING, String(first.id));
+  return first.id;
+}
+
+/* Called by register after a password account is created: on a
+   fresh install (no password accounts before this one) the new
+   account claims ownership; when an owner already exists this is a
+   no-op. getOwnerId's adoption would find the same account, so this
+   simply makes the claim explicit at the moment it happens. */
+async function claimOwnershipIfFree(db: Db, userId: number): Promise<void> {
+  if ((await getOwnerId(db)) === null) {
+    await setSetting(db, OWNER_SETTING, String(userId));
+  }
+}
+
+async function isOwner(db: Db, userId: number): Promise<boolean> {
+  const ownerId = await getOwnerId(db);
+  return ownerId !== null && ownerId === userId;
+}
+
+/* The gate for every global-config write: a live session for the
+   owner account itself, the account must not be the demo account,
+   and the caller must re-confirm the owner's account password —
+   a hijacked session alone can't rotate the app's secrets. */
+async function requireOwner(
+  ctx: Ctx,
+  args: { sessionToken?: string; userId: number; password: string },
+): Promise<typeof schema.profiles.$inferSelect> {
+  const userId = await requireAuth(ctx, args);
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.profiles)
+    .where(eq(schema.profiles.id, userId)).limit(1);
+  const profile = rows[0];
+  if (!profile || profile.authProvider === "demo" || profile.email === DEMO_EMAIL
+    || !(await isOwner(db, userId))) {
+    throw new Error(OWNER_ONLY_MESSAGE);
+  }
+  if (!profile.passwordHash || !(await verifyPassword(args.password, profile.passwordHash))) {
+    throw new Error(OWNER_PASSWORD_MESSAGE);
+  }
+  return profile;
+}
+
+/* One audit-log row per global-config change. Only the fact and
+   kind of the change is recorded — never a secret value. */
+async function logConfigChange(db: Db, actor: { id: number; email: string }, change: string): Promise<void> {
+  await db.insert(schema.configAuditLog).values({
+    actorUserId: actor.id, actorEmail: actor.email, change, createdAt: new Date(),
+  });
+}
+
+/* Google OAuth redirect-URI allowlist (audit C1): the redirect URI
+   is part of the app's sign-in security — a foreign URI would let a
+   swapped OAuth client send verified identities somewhere else. Only
+   this app's own addresses are accepted: the production site
+   (vesh.in and its subdomains, https) and local development
+   (localhost / 127.0.0.1, any port). Anything else is refused. */
+function isAllowedRedirectUri(raw: string): boolean {
+  let url: URL;
+  try { url = new URL(raw); } catch { return false; }
+  if (url.hostname === "localhost" || url.hostname === "127.0.0.1") {
+    return url.protocol === "http:" || url.protocol === "https:";
+  }
+  if (url.protocol !== "https:") return false;
+  return url.hostname === "vesh.in" || url.hostname.endsWith(".vesh.in");
+}
+
+/* Grievance officer contact (DPDP Act): shown on the Privacy Policy
+   page. Until the owner sets a real monitored inbox in Profile, the
+   address is a clearly-marked placeholder — the policy page says so
+   next to it rather than presenting it as a working contact. */
+const GRIEVANCE_EMAIL_SETTING = "grievance_email";
+const GRIEVANCE_EMAIL_PLACEHOLDER = "grievance@vesh.in";
+
+/* ------------------------------------------------------------------ */
+/* Registration throttling + email verification (audit H4/H1,          */
+/* migration 0015)                                                     */
+/*                                                                     */
+/* Registration is throttled per email ("reg:<email>") and through a   */
+/* server-wide bucket ("reg:global"): the action runtime exposes no    */
+/* client IP to actions, so the per-IP dimension is enforced as this   */
+/* global cap alongside the per-email lock (documented in              */
+/* ARCHITECTURE.md). Verification-code entries throttle per email      */
+/* ("verify:<email>") exactly like reset-code entries. The rule is     */
+/* the same everywhere: 5 inside 15 minutes locks for 15 minutes;      */
+/* the global bucket's cap is higher (it aggregates everyone).         */
+/* ------------------------------------------------------------------ */
+
+const REGISTER_MAX_PER_EMAIL = 5;
+const REGISTER_MAX_GLOBAL = 50;
+const REGISTER_GLOBAL_KEY = "reg:global";
+const REGISTER_LOCKED_MESSAGE = "Too many sign-up attempts — try again in a few minutes.";
+const VERIFY_FAILED_MESSAGE = "That code doesn't match or has expired — check the code, or request a new one.";
+const VERIFY_LOCKED_MESSAGE = "Too many verification attempts — try again in a few minutes.";
+
+async function registerThrottleLocked(db: Db, key: string): Promise<boolean> {
+  const rows = await db.select().from(schema.registerAttempts)
+    .where(eq(schema.registerAttempts.key, key)).limit(1);
+  return Boolean(rows[0]?.lockedUntil && rows[0].lockedUntil.getTime() > now());
+}
+
+async function recordRegisterAttempt(db: Db, key: string, maxFailures: number): Promise<void> {
+  const t = now();
+  const newCount = sql`case when ${t} - register_attempts.last_attempt_at < ${LOGIN_WINDOW_MS} then register_attempts.failed_count + 1 else 1 end`;
+  await db.run(sql`
+    insert into register_attempts (key, failed_count, last_attempt_at, locked_until)
+    values (${key}, 1, ${t}, null)
+    on conflict(key) do update set
+      failed_count = ${newCount},
+      locked_until = case when (${newCount}) >= ${maxFailures} then ${t + LOGIN_LOCK_MS} else null end,
+      last_attempt_at = ${t}
+  `);
+}
+
+/* ------------------------------------------------------------------ */
+/* Next-tier audit fixes (2026-12-03): request throttles, vision      */
+/* budget, per-account quotas and the janitor                          */
+/*                                                                     */
+/* H2: password-reset REQUESTS are throttled per email — at most      */
+/* RESET_REQ_MAX mints per rolling hour — and a still-live code is    */
+/* never re-minted (the requester already holds a working code).      */
+/* H3: Google flow starts are throttled server-wide (the runtime      */
+/* exposes no client IP; same honest workaround as registration),     */
+/* and callback failures count per state, never in one global         */
+/* bucket, so forged callbacks can't lock out real users.             */
+/* H7: Gemini vision calls are capped per account per day             */
+/* (VISION_DAILY_CAP) with a short cooldown between calls — the       */
+/* owner's single global key is shared by every account, demo         */
+/* included, so an uncapped loop could burn the whole quota.          */
+/* H8: per-account storage quotas (hard caps with clear messages      */
+/* for wardrobe / saved outfits / runway plans; retention trims       */
+/* for analyses, feedback and wear logs), plus a janitor that         */
+/* deletes expired sessions / OAuth states / codes and stale          */
+/* throttle rows. The janitor runs lazily from auth actions, at       */
+/* most once per 10 minutes per server process — no cron.             */
+/* Counters live in app_settings as small JSON values.                */
+/* ------------------------------------------------------------------ */
+
+const HOUR_MS = 60 * 60_000;
+const RESET_REQ_MAX_PER_HOUR = 5;
+const GOOGLE_AUTH_STARTS_MAX_PER_HOUR = 30;
+const VISION_DAILY_CAP = 20;
+const VISION_COOLDOWN_MS = 15_000;
+const MAX_WARDROBE_ITEMS = 500;
+const MAX_SAVED_OUTFITS = 200;
+const MAX_RUNWAY_PLANS = 50;
+const MAX_BUY_ANALYSES_KEPT = 200;
+const MAX_FEEDBACK_KEPT = 1000;
+const MAX_WEAR_LOGS_KEPT = 2000;
+
+/* One rolling-window counter in app_settings: { start, count }.
+   readWindowCount reports the count inside the current window
+   (0 once the window has rolled); bumpWindowCount starts a fresh
+   window when the old one has expired, else increments. */
+type WindowCounter = { start: number; count: number };
+
+async function readWindowCount(db: Db, key: string, windowMs: number): Promise<number> {
+  const raw = await getSetting(db, key);
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw) as WindowCounter;
+    if (typeof parsed.start !== "number" || typeof parsed.count !== "number") return 0;
+    return now() - parsed.start < windowMs ? parsed.count : 0;
+  } catch { return 0; }
+}
+
+async function bumpWindowCount(db: Db, key: string, windowMs: number): Promise<number> {
+  const raw = await getSetting(db, key);
+  let counter: WindowCounter = { start: now(), count: 0 };
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as WindowCounter;
+      if (typeof parsed.start === "number" && typeof parsed.count === "number"
+        && now() - parsed.start < windowMs) {
+        counter = parsed;
+      }
+    } catch { /* corrupt counter — start fresh rather than fail the request */ }
+  }
+  counter.count += 1;
+  await setSetting(db, key, JSON.stringify(counter));
+  return counter.count;
+}
+
+/* The vision budget (H7), shared by analyzeClothing and Snap &
+   Style so both draw on the same per-account pool: VISION_DAILY_CAP
+   Gemini calls per account per UTC day, at least VISION_COOLDOWN_MS
+   apart. "daily" is answered before "cooldown" so a capped account
+   always hears the real reason. recordVisionCall is called just
+   before a Gemini call is made — an attempted call counts, because
+   it is the call itself that spends the owner's quota. */
+function visionDayKey(userId: number): string {
+  return `visionday:${userId}:${new Date(now()).toISOString().slice(0, 10)}`;
+}
+
+async function visionGate(db: Db, userId: number): Promise<"ok" | "daily" | "cooldown"> {
+  const usedRaw = await getSetting(db, visionDayKey(userId));
+  const used = usedRaw ? Number.parseInt(usedRaw, 10) || 0 : 0;
+  if (used >= VISION_DAILY_CAP) return "daily";
+  const lastRaw = await getSetting(db, `visionlast:${userId}`);
+  const last = lastRaw ? Number.parseInt(lastRaw, 10) || 0 : 0;
+  if (last && now() - last < VISION_COOLDOWN_MS) return "cooldown";
+  return "ok";
+}
+
+async function recordVisionCall(db: Db, userId: number): Promise<void> {
+  const key = visionDayKey(userId);
+  const usedRaw = await getSetting(db, key);
+  const used = usedRaw ? Number.parseInt(usedRaw, 10) || 0 : 0;
+  await setSetting(db, key, String(used + 1));
+  await setSetting(db, `visionlast:${userId}`, String(now()));
+}
+
+const VISION_DAILY_MESSAGE = "Daily AI scan limit reached — each account gets 20 photo reads a day, and yours are used up. The limit resets tomorrow; the starting-guess scan still works in the meantime.";
+const VISION_COOLDOWN_MESSAGE = "You're scanning quickly — photo reads need a few seconds between calls, so this photo wasn't read.";
+
+/* Retention trim (H8): keeps a user's newest `keep` rows in one of
+   the append-only tables. Table names are fixed server-side
+   literals — never request input — and both numbers are integers
+   from our own code, so the raw SQL carries no injection surface. */
+async function trimUserRows(db: Db, table: "buy_analyses" | "feedback" | "wear_logs", userId: number, keep: number): Promise<void> {
+  const uid = Math.trunc(userId);
+  const k = Math.trunc(keep);
+  await db.run(sql.raw(
+    `delete from ${table} where user_id = ${uid} and id not in (select id from ${table} where user_id = ${uid} order by id desc limit ${k})`,
+  ));
+}
+
+/* The janitor (H8): removes rows whose only job was to exist for a
+   while — expired sessions, expired Google OAuth states, expired
+   code rows (reset / verification / deletion), throttle rows whose
+   window and lock have both passed, and yesterday's vision / reset
+   counters. Runs lazily from the auth actions, throttled to once
+   per 10 minutes per process; every delete is idempotent, so two
+   processes racing it is harmless. */
+let janitorLastRun = 0;
+
+async function runJanitor(db: Db): Promise<void> {
+  const t = now();
+  await db.delete(schema.sessions).where(sql`${schema.sessions.expiresAt} <= ${t}`);
+  await db.delete(schema.googleOauthStates).where(sql`${schema.googleOauthStates.expiresAt} <= ${t}`);
+  await db.delete(schema.passwordResets).where(sql`${schema.passwordResets.expiresAt} <= ${t}`);
+  await db.delete(schema.emailVerifications).where(sql`${schema.emailVerifications.expiresAt} <= ${t}`);
+  await db.delete(schema.deleteCodes).where(sql`${schema.deleteCodes.expiresAt} <= ${t}`);
+  const staleBefore = t - LOGIN_WINDOW_MS;
+  await db.delete(schema.loginAttempts).where(sql`
+    ${schema.loginAttempts.lastAttemptAt} < ${staleBefore}
+    and (${schema.loginAttempts.lockedUntil} is null or ${schema.loginAttempts.lockedUntil} <= ${t})`);
+  await db.delete(schema.resetAttempts).where(sql`
+    ${schema.resetAttempts.lastAttemptAt} < ${staleBefore}
+    and (${schema.resetAttempts.lockedUntil} is null or ${schema.resetAttempts.lockedUntil} <= ${t})`);
+  await db.delete(schema.registerAttempts).where(sql`
+    ${schema.registerAttempts.lastAttemptAt} < ${staleBefore}
+    and (${schema.registerAttempts.lockedUntil} is null or ${schema.registerAttempts.lockedUntil} <= ${t})`);
+  /* Counter keys: today's vision counters and live windows stay;
+     anything older is swept. */
+  const today = new Date(t).toISOString().slice(0, 10);
+  const settingRows = await db.select({ key: schema.appSettings.key, value: schema.appSettings.value })
+    .from(schema.appSettings);
+  for (const row of settingRows) {
+    if (row.key.startsWith("visionday:") && !row.key.endsWith(`:${today}`)) {
+      await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
+    } else if (row.key.startsWith("resetreq:") || row.key === "googleauth:starts") {
+      try {
+        const parsed = JSON.parse(row.value) as WindowCounter;
+        if (typeof parsed.start !== "number" || t - parsed.start >= HOUR_MS) {
+          await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
+        }
+      } catch {
+        await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
+      }
+    }
+  }
+}
+
+async function maybeRunJanitor(db: Db): Promise<void> {
+  if (now() - janitorLastRun < 10 * 60_000) return;
+  janitorLastRun = now();
+  try { await runJanitor(db); } catch { /* housekeeping never blocks an auth action */ }
+}
+
+/* Mints a fresh 6-digit code for an email in the given code table
+   (password_resets or email_verifications — same shape), replacing
+   any previous code, and returns the plaintext code for the email.
+   Only its SHA-256 hash is stored. */
+async function mintCode(
+  db: Db,
+  table: typeof schema.passwordResets | typeof schema.emailVerifications | typeof schema.deleteCodes,
+  email: string,
+): Promise<string> {
+  const rand = new Uint32Array(1);
+  crypto.getRandomValues(rand);
+  const code = String(100_000 + ((rand[0] ?? 0) % 900_000));
+  const codeHash = await sha256Hex(code);
+  const createdAt = new Date();
+  const expiresAt = new Date(now() + RESET_CODE_TTL_MS);
+  await db.insert(table).values({
+    email, codeHash, expiresAt, createdAt, delivery: "queued",
+  }).onConflictDoUpdate({
+    target: table.email,
+    set: { codeHash, expiresAt, createdAt, delivery: "queued" },
+  });
+  return code;
+}
+
+/* Compares a user-entered code against a stored hash in constant
+   time over the hash text — the same comparison resetPassword has
+   always used. */
+function codeMatches(givenHash: string, storedHash: string): boolean {
+  let diff = givenHash.length ^ storedHash.length;
+  for (let i = 0; i < Math.min(givenHash.length, storedHash.length); i++) {
+    diff |= givenHash.charCodeAt(i) ^ storedHash.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Google sign-in — OAuth 2.0 authorization-code flow                  */
 /*                                                                     */
 /* startGoogleAuth mints a random state + nonce (only the state's      */
@@ -1648,21 +2096,32 @@ async function recordResetFailure(db: Db, email: string): Promise<void> {
 /* login screen shows "Google sign-in isn't set up yet" instead of a   */
 /* broken button.                                                      */
 /*                                                                     */
-/* Rate limiting (issue 10) covers this flow too: failed callbacks     */
-/* count against a shared "google-callback" bucket in the same         */
-/* login_attempts table (5 failures in 15 minutes locks Google         */
-/* sign-in for 15 minutes), and once an email is verified its own      */
-/* lockout is honoured — a locked email cannot be signed into via      */
-/* Google either, and failures after verification count against it.    */
-/* Every callback error is the same generic message, so a response     */
-/* never reveals whether an email has an account.                      */
+/* Rate limiting (issue 10, reworked by audit H3) covers this flow
+   too — but failures no longer count against one shared bucket:
+   that let five forged callbacks lock Google sign-in for EVERYONE
+   for 15 minutes. Now each callback's failures count against a
+   bucket keyed by the hash of the state it presented
+   ("gcb:<state hash prefix>" in the same login_attempts table):
+   a forged or replayed state can only ever lock its own bucket,
+   which no legitimate sign-in will ever present (real states are
+   minted fresh per attempt by startGoogleAuth). Flow starts are
+   throttled server-wide instead (GOOGLE_AUTH_STARTS_MAX_PER_HOUR
+   per rolling hour — the runtime exposes no client IP, the same
+   honest workaround registration uses). Once an email is verified
+   its own lockout is honoured — a locked email cannot be signed
+   into via Google either, and failures after verification count
+   against it. Every callback error is the same generic message,
+   so a response never reveals whether an email has an account.   */
 /* ------------------------------------------------------------------ */
 
 const GOOGLE_CLIENT_ID_SETTING = "google_oauth_client_id";
 const GOOGLE_CLIENT_SECRET_SETTING = "google_oauth_client_secret";
 const GOOGLE_REDIRECT_URI_SETTING = "google_oauth_redirect_uri";
 const GOOGLE_STATE_TTL_MS = 10 * 60_000;
-const GOOGLE_CALLBACK_BUCKET = "google-callback";
+/* Per-state callback failure buckets (audit H3): the login_attempts
+   key for a callback is this prefix + a prefix of the presented
+   state's hash — never a single shared bucket. */
+const GOOGLE_CALLBACK_BUCKET_PREFIX = "gcb:";
 const GOOGLE_FAILED_MESSAGE = "Google sign-in didn't work — try again, or use your email and password.";
 const GOOGLE_NOT_CONFIGURED_MESSAGE = "Google sign-in isn't set up yet — it needs a (free) Google Cloud OAuth client. Add the client ID and secret under Profile → Google Sign-In Settings.";
 
@@ -1741,17 +2200,71 @@ async function probeResendKey(apiKey: string): Promise<"ok" | "invalid" | "unrea
   }
 }
 
-/* Sends one reset code through Resend and returns the value to
-   record on the password_resets row's delivery field: the Resend
-   message id on success ("resend:<id>"), "resend-failed" on any
-   failure, and "no-email-channel" when Email Settings aren't
-   configured at all — the honest standalone state where the code
-   exists but nothing can mail it. The caller never exposes any of
-   this to the requester. */
-async function sendResetCodeViaResend(db: Db, to: string, name: string, code: string): Promise<string> {
+/* The three kinds of 6-digit code email the app sends. All share the
+   reset machinery's rules (10-minute, single-use codes) and delivery
+   channels; only the copy differs. */
+type CodePurpose = "reset" | "verify" | "delete";
+
+function codeEmailCopy(purpose: CodePurpose, name: string, code: string): { subject: string; lines: string[] } {
+  if (purpose === "delete") {
+    return {
+      subject: "Your WearWise account deletion code",
+      lines: [
+        `Hi ${name},`,
+        "",
+        `Your WearWise account deletion code is: ${code}`,
+        "",
+        "Enter this code in the WearWise app within 10 minutes to confirm deleting your account and everything in it. The code works once.",
+        "",
+        "If you didn't ask to delete your account, ignore this email and consider changing how you sign in — someone with access to your session requested it.",
+        "",
+        "— WearWise",
+      ],
+    };
+  }
+  if (purpose === "verify") {
+    return {
+      subject: "Your WearWise email verification code",
+      lines: [
+        `Hi ${name},`,
+        "",
+        `Your WearWise email verification code is: ${code}`,
+        "",
+        "Enter this code in the WearWise app within 10 minutes to verify your email and finish creating your account. The code works once.",
+        "",
+        "If you didn't create a WearWise account, you can ignore this email — no account can be used until this code is entered.",
+        "",
+        "— WearWise",
+      ],
+    };
+  }
+  return {
+    subject: "Your WearWise password reset code",
+    lines: [
+      `Hi ${name},`,
+      "",
+      `Your WearWise password reset code is: ${code}`,
+      "",
+      "Enter this code in the WearWise app within 10 minutes to set a new password. The code works once.",
+      "",
+      "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
+      "",
+      "— WearWise",
+    ],
+  };
+}
+
+/* Sends one code email through Resend and returns the value to
+   record on the code row's delivery field: the Resend message id on
+   success ("resend:<id>"), "resend-failed" on any failure, and
+   "no-email-channel" when Email Settings aren't configured at all —
+   the honest standalone state where the code exists but nothing can
+   mail it. The caller never exposes any of this to the requester. */
+async function sendCodeViaResend(db: Db, to: string, name: string, code: string, purpose: CodePurpose): Promise<string> {
   const apiKey = await getSetting(db, RESEND_API_KEY_SETTING);
   const from = await getSetting(db, RESEND_FROM_SETTING);
   if (!apiKey || !from) return "no-email-channel";
+  const copy = codeEmailCopy(purpose, name, code);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 10_000);
   try {
@@ -1762,18 +2275,8 @@ async function sendResetCodeViaResend(db: Db, to: string, name: string, code: st
       body: JSON.stringify({
         from,
         to: [to],
-        subject: "Your WearWise password reset code",
-        text: [
-          `Hi ${name},`,
-          "",
-          `Your WearWise password reset code is: ${code}`,
-          "",
-          "Enter this code in the WearWise app within 10 minutes to set a new password. The code works once.",
-          "",
-          "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
-          "",
-          "— WearWise",
-        ].join("\n"),
+        subject: copy.subject,
+        text: copy.lines.join("\n"),
       }),
     });
     if (res.status !== 200) return "resend-failed";
@@ -1784,6 +2287,44 @@ async function sendResetCodeViaResend(db: Db, to: string, name: string, code: st
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* Delivers a freshly minted code through whichever channel this
+   server has — the user's own agent via Gmail on the hosted app
+   (the declared send channel; the action only queues it), Resend on
+   a standalone server — and returns the delivery value to record on
+   the code row. A failed send is indistinguishable from a sent one
+   to the requester; the status exists for honest server-side
+   reporting only. Shared by password reset and email verification
+   so both use exactly the same channel (audit H4). */
+async function deliverCodeEmail(
+  ctx: Ctx,
+  db: Db,
+  args: { to: string; name: string; code: string; purpose: CodePurpose },
+): Promise<string> {
+  if (typeof ctx.agent?.spawnTask === "function") {
+    const copy = codeEmailCopy(args.purpose, args.name, args.code);
+    const taskLabel = args.purpose === "verify" ? "email-verification" : args.purpose === "delete" ? "account-deletion" : "password-reset";
+    try {
+      const task = await ctx.agent.spawnTask(
+        [
+          `Send ONE ${taskLabel} email for the WearWise wardrobe app, then stop.`,
+          "Use the Gmail connector (users.messages.send) to send an email from the user's connected Gmail account with exactly this content:",
+          "",
+          `To: ${args.to}`,
+          `Subject: ${copy.subject}`,
+          "Body:",
+          ...copy.lines,
+          "",
+          "Do not send any other email, do not change anything else, and do not repeat the code anywhere else.",
+        ].join("\n"),
+      );
+      return task && task.ok === false ? "task-failed" : "task-started";
+    } catch {
+      return "task-failed";
+    }
+  }
+  return sendCodeViaResend(db, args.to, args.name, args.code, args.purpose);
 }
 
 /* Signs a user in from a VERIFIED Google identity (email + name +
@@ -1825,8 +2366,17 @@ async function completeGoogleSignIn(
       await db.update(schema.profiles).set({ googleSub: identity.sub })
         .where(eq(schema.profiles.id, existing.id));
     }
+    /* Google has just verified this email itself, so a still-
+       unverified password account that links Google is verified by
+       that proof — its emailed-code step is complete. */
+    if (existing.emailVerified === 0) {
+      await db.update(schema.profiles).set({ emailVerified: 1 })
+        .where(eq(schema.profiles.id, existing.id));
+      await db.delete(schema.emailVerifications)
+        .where(eq(schema.emailVerifications.email, email));
+    }
     await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
-    return { profile: { ...existing, googleSub: identity.sub }, seeded: false };
+    return { profile: { ...existing, googleSub: identity.sub, emailVerified: 1 }, seeded: false };
   }
   const name = identity.name.trim() || email.split("@")[0] || "Friend";
   const inserted = await db.insert(schema.profiles).values({
@@ -2003,35 +2553,176 @@ const deleteAccountResponse = z.object({
 
 export const Actions = {
   register: defineAction({
-    description: "Creates a WearWise account with an email + password (PBKDF2-hashed server-side), seeds the real branded wardrobe, and returns a profile plus a server session token.",
+    description: "Starts account creation: requires consent to the Terms of Service + Privacy Policy and an 18+ confirmation (both recorded on the account), creates the account UNVERIFIED with a PBKDF2-hashed password, seeds the real branded wardrobe, and emails a 6-digit verification code through the same channel password reset uses (agent Gmail on the hosted app, Resend on standalone when configured). No session is issued — the account cannot sign in until verifyEmail redeems the code. The response is always the same generic success: a duplicate email, a throttled address and a fresh signup are indistinguishable, so registration never reveals whether an email already has an account. Rate-limited per email and through a server-wide bucket (5 per email / 50 global inside 15 minutes locks for 15 minutes). The first password account on a fresh install also claims app ownership (see getOwnerId).",
     request: z.object({
       name: z.string().min(1).max(80),
       email: z.string().email().max(120),
       password: z.string().min(8).max(200),
+      consent: z.boolean(),
+      ageConfirmed: z.boolean(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      /* Consent is a hard gate (DPDP): no agreement, no account —
+         and the refusal names exactly what's missing, since unlike
+         the duplicate case there's nothing to hide here. */
+      if (!args.consent) {
+        throw new Error("Please agree to the Terms of Service and Privacy Policy to create your account.");
+      }
+      if (!args.ageConfirmed) {
+        throw new Error("WearWise is for users aged 18 or over — please confirm you're 18 or older to create an account.");
+      }
+      const db = ctx.db<typeof schema>();
+      await maybeRunJanitor(db);
+      const email = args.email.trim().toLowerCase();
+      /* Throttle before any account work: a locked email or a
+         tripped global cap gets the lock message (which reveals
+         nothing about whether the email has an account), and every
+         attempt — successful, duplicate or refused — counts. */
+      if (await registerThrottleLocked(db, `reg:${email}`)
+        || await registerThrottleLocked(db, REGISTER_GLOBAL_KEY)) {
+        throw new Error(REGISTER_LOCKED_MESSAGE);
+      }
+      await recordRegisterAttempt(db, `reg:${email}`, REGISTER_MAX_PER_EMAIL);
+      await recordRegisterAttempt(db, REGISTER_GLOBAL_KEY, REGISTER_MAX_GLOBAL);
+      const existingRows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const existing = existingRows[0];
+      if (existing) {
+        /* Duplicate email: the response stays the generic success.
+           A VERIFIED account (or the demo / a Google account) is
+           left completely untouched — no code, no changes. An
+           UNVERIFIED password account is treated as the same person
+           restarting signup (they can't have used the app yet):
+           refresh the name, password and consent from this attempt
+           and send a fresh code, so a typo'd first try isn't a
+           dead end. */
+        if (existing.authProvider === "password" && existing.emailVerified === 0
+          && existing.email !== DEMO_EMAIL) {
+          await db.update(schema.profiles).set({
+            name: args.name.trim(),
+            passwordHash: await hashPassword(args.password),
+            consentAt: new Date(),
+          }).where(eq(schema.profiles.id, existing.id));
+          const codeRows = await db.select().from(schema.emailVerifications)
+            .where(eq(schema.emailVerifications.email, email)).limit(1);
+          const tooSoon = Boolean(codeRows[0] && now() - codeRows[0].createdAt.getTime() < 60_000);
+          if (!tooSoon) {
+            const code = await mintCode(db, schema.emailVerifications, email);
+            const delivery = await deliverCodeEmail(ctx, db, {
+              to: email, name: args.name.trim(), code, purpose: "verify",
+            });
+            await db.update(schema.emailVerifications).set({ delivery })
+              .where(eq(schema.emailVerifications.email, email));
+          }
+        }
+        return { ok: true };
+      }
+      let profile: typeof schema.profiles.$inferSelect | undefined;
+      try {
+        const inserted = await db.insert(schema.profiles).values({
+          name: args.name.trim(), email,
+          passwordHash: await hashPassword(args.password), authProvider: "password",
+          emailVerified: 0, consentAt: new Date(),
+        }).returning();
+        profile = inserted[0];
+      } catch {
+        /* Two registrations for the same new email racing: the
+           loser's insert hits the email unique constraint. That is
+           just the duplicate case arriving late — the generic
+           success below is the correct answer, never a raw error. */
+        const raced = await db.select().from(schema.profiles)
+          .where(eq(schema.profiles.email, email)).limit(1);
+        if (raced[0]) return { ok: true };
+        throw new Error("Something went wrong creating your account — try again.");
+      }
+      if (!profile) throw new Error("register: profile insert failed");
+      await seedNewAccount(db, profile.id);
+      /* Fresh install: the first password account owns the app's
+         global config (audit C1). No-op when an owner exists. */
+      await claimOwnershipIfFree(db, profile.id);
+      const code = await mintCode(db, schema.emailVerifications, email);
+      const delivery = await deliverCodeEmail(ctx, db, {
+        to: email, name: profile.name, code, purpose: "verify",
+      });
+      await db.update(schema.emailVerifications).set({ delivery })
+        .where(eq(schema.emailVerifications.email, email));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  verifyEmail: defineAction({
+    description: "Email verification, step 2: redeems the 6-digit code emailed at registration — marks the account verified, deletes the code (single-use), clears the verification throttle and returns a normal sign-in (profile + 30-day server session), so verifying lands the user inside the app. Wrong, expired or unknown codes all fail with the same generic message and count toward the verification lockout (5 failures in 15 minutes locks verification for that email for 15 minutes).",
+    request: z.object({
+      email: z.string().email().max(120),
+      code: z.string().min(1).max(12),
     }),
     response: authResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const email = args.email.trim().toLowerCase();
-      const existing = await db.select().from(schema.profiles)
-        .where(eq(schema.profiles.email, email)).limit(1);
-      if (existing[0]) {
-        throw new Error("An account with that email already exists — log in instead.");
+      const throttleKey = `verify:${email}`;
+      if (await registerThrottleLocked(db, throttleKey)) {
+        throw new Error(VERIFY_LOCKED_MESSAGE);
       }
-      const inserted = await db.insert(schema.profiles).values({
-        name: args.name.trim(), email,
-        passwordHash: await hashPassword(args.password), authProvider: "password",
-      }).returning();
-      const profile = inserted[0];
-      if (!profile) throw new Error("register: profile insert failed");
-      await seedNewAccount(db, profile.id);
+      const fail = async (): Promise<never> => {
+        await recordRegisterAttempt(db, throttleKey, REGISTER_MAX_PER_EMAIL);
+        throw new Error(VERIFY_FAILED_MESSAGE);
+      };
+      const profileRows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const profile = profileRows[0];
+      if (!profile || profile.authProvider !== "password" || profile.emailVerified !== 0) {
+        return fail();
+      }
+      const codeRows = await db.select().from(schema.emailVerifications)
+        .where(eq(schema.emailVerifications.email, email)).limit(1);
+      const row = codeRows[0];
+      if (!row || row.expiresAt.getTime() <= now()) return fail();
+      const givenHash = await sha256Hex(args.code.trim());
+      if (!codeMatches(givenHash, row.codeHash)) return fail();
+      /* Success: verified flag in, code + throttle out, and the
+         first real session — verification IS the first sign-in. */
+      await db.update(schema.profiles).set({ emailVerified: 1 })
+        .where(eq(schema.profiles.id, profile.id));
+      await db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, email));
+      await db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, throttleKey));
       const session = await issueSession(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
+        profile: profileOut({ ...profile, emailVerified: 1 }),
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: true, needsRealUpgrade: false,
       };
+    },
+  }),
+
+  resendVerificationCode: defineAction({
+    description: "Resends the registration verification code: if an unverified password account exists for the email, mints a fresh 6-digit code (10 minutes, single-use) and emails it through the same channel as registration. The response is always the same generic success, so it never reveals whether an account exists or whether it still needs verifying. A code sent less than a minute ago is not re-sent.",
+    request: z.object({ email: z.string().email().max(120) }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      const profileRows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const profile = profileRows[0];
+      if (profile && profile.authProvider === "password" && profile.emailVerified === 0
+        && !(await registerThrottleLocked(db, `verify:${email}`))) {
+        const codeRows = await db.select().from(schema.emailVerifications)
+          .where(eq(schema.emailVerifications.email, email)).limit(1);
+        const tooSoon = Boolean(codeRows[0] && now() - codeRows[0].createdAt.getTime() < 60_000);
+        if (!tooSoon) {
+          const code = await mintCode(db, schema.emailVerifications, email);
+          const delivery = await deliverCodeEmail(ctx, db, {
+            to: email, name: profile.name, code, purpose: "verify",
+          });
+          await db.update(schema.emailVerifications).set({ delivery })
+            .where(eq(schema.emailVerifications.email, email));
+        }
+      }
+      return { ok: true };
     },
   }),
 
@@ -2044,6 +2735,7 @@ export const Actions = {
     response: authResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      await maybeRunJanitor(db);
       const email = args.email.trim().toLowerCase();
       /* Rate limit first (issue 10): a locked email is refused BEFORE
          any password verification, with the same message whether or
@@ -2099,13 +2791,25 @@ export const Actions = {
         await recordLoginFailure(db, email);
         throw new Error(LOGIN_FAILED_MESSAGE);
       }
+      if (profile.emailVerified === 0) {
+        /* Unverified registration (audit H4): the password matched,
+           but the account stays unusable until the emailed code is
+           redeemed via verifyEmail. The refusal is the generic
+           sign-in failure — it must not reveal that an account
+           exists and merely awaits verification — and it is NOT
+           recorded as a failure, because the credentials were right.
+           (Accounts created before verification existed carry
+           email_verified = 1 from the migration, so only fresh,
+           never-verified registrations ever reach this branch.) */
+        throw new Error(LOGIN_FAILED_MESSAGE);
+      }
       /* A successful sign-in clears the email's failure counter. */
       await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
       const session = await issueSession(db, profile.id);
       const needsRealUpgrade = claimed ? false : await needsRealUpgradeFor(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
+        profile: profileOut(profile),
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: false, needsRealUpgrade,
       };
@@ -2118,6 +2822,7 @@ export const Actions = {
     response: authResponse,
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
+      await maybeRunJanitor(db);
       const email = DEMO_EMAIL;
       const rows = await db.select().from(schema.profiles)
         .where(eq(schema.profiles.email, email)).limit(1);
@@ -2136,14 +2841,14 @@ export const Actions = {
            and a password login may have claimed it before this guard
            existed. The demo account is passwordless by design. */
         await db.update(schema.profiles)
-          .set({ authProvider: "demo", passwordHash: null })
+          .set({ authProvider: "demo", passwordHash: null, googleSub: null })
           .where(eq(schema.profiles.id, profile.id));
       }
       const session = await issueSession(db, profile.id);
       const needsRealUpgrade = seeded ? false : await needsRealUpgradeFor(db, profile.id);
       ctx.invalidateQueries();
       return {
-        profile: { id: profile.id, name: profile.name, email: profile.email, authProvider: profile.authProvider },
+        profile: profileOut(profile),
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded, needsRealUpgrade,
       };
@@ -2162,12 +2867,116 @@ export const Actions = {
     },
   }),
 
+  changePassword: defineAction({
+    description: "Changes the signed-in account's password (audit H9): the current password must be re-entered and verified, the new PBKDF2 hash replaces the old one, and every OTHER session for the account is revoked — the session making the change stays signed in. Wrong current passwords count toward the same per-email login lockout as failed sign-ins. Google-only and demo accounts have no password to change and get a plain explanation instead.",
+    request: z.object({
+      ...authFields,
+      currentPassword: z.string().min(1).max(200),
+      newPassword: z.string().min(8).max(200),
+    }),
+    response: z.object({ ok: z.literal(true), otherSessionsEnded: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; otherSessionsEnded: number }> {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.id, userId)).limit(1);
+      const profile = rows[0];
+      if (!profile) throw new Error("That account no longer exists.");
+      if (profile.authProvider === "demo" || profile.email === DEMO_EMAIL) {
+        throw new Error("The shared demo account has no password — create your own account to set one.");
+      }
+      if (!profile.passwordHash) {
+        throw new Error("This account signs in with Google and has no password to change — Google manages its sign-in.");
+      }
+      /* A locked email stays locked here too, and a wrong current
+         password counts exactly like a failed sign-in — otherwise
+         this action would be an unthrottled password oracle for a
+         stolen session. */
+      const attemptRows = await db.select().from(schema.loginAttempts)
+        .where(eq(schema.loginAttempts.email, profile.email)).limit(1);
+      if (attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now()) {
+        throw new Error(LOGIN_LOCKED_MESSAGE);
+      }
+      if (!(await verifyPassword(args.currentPassword, profile.passwordHash))) {
+        await recordLoginFailure(db, profile.email);
+        throw new Error("Your current password doesn't match — nothing was changed.");
+      }
+      await db.update(schema.profiles)
+        .set({ passwordHash: await hashPassword(args.newPassword) })
+        .where(eq(schema.profiles.id, profile.id));
+      await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, profile.email));
+      /* Revoke every OTHER session; the caller's own token (already
+         validated by requireAuth) is the one that survives. */
+      const currentHash = await sha256Hex(args.sessionToken ?? "");
+      const others = await db.select({ id: schema.sessions.id }).from(schema.sessions)
+        .where(and(
+          eq(schema.sessions.userId, userId),
+          ne(schema.sessions.tokenHash, currentHash),
+        ));
+      await db.delete(schema.sessions)
+        .where(and(
+          eq(schema.sessions.userId, userId),
+          ne(schema.sessions.tokenHash, currentHash),
+        ));
+      ctx.invalidateQueries();
+      return { ok: true, otherSessionsEnded: others.length };
+    },
+  }),
+
+  signOutEverywhere: defineAction({
+    description: "Signs the account out on every device (audit H9): deletes ALL of the user's server sessions, including the one making this call, so every signed-in browser or phone must log in again. Returns how many sessions were ended.",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true), sessionsEnded: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; sessionsEnded: number }> {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select({ id: schema.sessions.id }).from(schema.sessions)
+        .where(eq(schema.sessions.userId, userId));
+      await db.delete(schema.sessions).where(eq(schema.sessions.userId, userId));
+      ctx.invalidateQueries();
+      return { ok: true, sessionsEnded: rows.length };
+    },
+  }),
+
+  requestDeleteAccountCode: defineAction({
+    description: "Account deletion, step 1 for Google-only accounts (audit H9): emails a fresh 6-digit deletion-confirmation code to the account's own email address (only its SHA-256 hash is stored; 10 minutes, single-use, in its own delete_codes table so it can never double as a reset or verification code). Google-only accounts use this because they have no password to confirm with, and typing the account email — which Profile displays — was too weak. Password accounts don't need it and are told to confirm with their password instead. A code minted less than a minute ago is not re-sent.",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.id, userId)).limit(1);
+      const profile = rows[0];
+      if (!profile) throw new Error("That account no longer exists.");
+      if (profile.authProvider === "demo" || profile.email === DEMO_EMAIL) {
+        throw new Error("The shared demo account can't be deleted.");
+      }
+      if (profile.passwordHash) {
+        throw new Error("Your account has a password — confirm deletion with your password instead; no code was sent.");
+      }
+      const existingRows = await db.select().from(schema.deleteCodes)
+        .where(eq(schema.deleteCodes.email, profile.email)).limit(1);
+      const tooSoon = Boolean(existingRows[0] && now() - existingRows[0].createdAt.getTime() < 60_000);
+      if (!tooSoon) {
+        const code = await mintCode(db, schema.deleteCodes, profile.email);
+        const delivery = await deliverCodeEmail(ctx, db, {
+          to: profile.email, name: profile.name, code, purpose: "delete",
+        });
+        await db.update(schema.deleteCodes).set({ delivery })
+          .where(eq(schema.deleteCodes.email, profile.email));
+      }
+      return { ok: true };
+    },
+  }),
+
   getSession: defineAction({
     description: "Validates a stored session token and returns its profile, or a null profile when the token is unknown or expired — used to restore (or drop) a saved sign-in on app load.",
     request: z.object({ sessionToken: z.string().min(1).max(200) }),
     response: z.object({ profile: profileSchema.nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      await maybeRunJanitor(db);
       const rows = await db.select().from(schema.sessions)
         .where(eq(schema.sessions.tokenHash, await sha256Hex(args.sessionToken))).limit(1);
       const session = rows[0];
@@ -2181,7 +2990,7 @@ export const Actions = {
       const profiles = await db.select().from(schema.profiles)
         .where(eq(schema.profiles.id, session.userId)).limit(1);
       const p = profiles[0];
-      return { profile: p ? { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider } : null };
+      return { profile: p ? profileOut(p) : null };
     },
   }),
 
@@ -2197,13 +3006,20 @@ export const Actions = {
   }),
 
   startGoogleAuth: defineAction({
-    description: "Begins Google sign-in (OAuth 2.0 authorization-code flow): mints a random state + nonce, stores only the state's SHA-256 hash server-side (10 minutes, single-use), and returns Google's authorization URL for the browser to open. Fails with a plain not-set-up message when no Google OAuth client is configured.",
+    description: "Begins Google sign-in (OAuth 2.0 authorization-code flow): mints a random state + nonce, stores only the state's SHA-256 hash server-side (10 minutes, single-use), and returns Google's authorization URL for the browser to open. Fails with a plain not-set-up message when no Google OAuth client is configured. Throttled server-wide (audit H3): at most 30 flow starts per rolling hour — the action is unauthenticated, and the runtime exposes no client IP, so the cap is a server-wide window (the same honest workaround registration uses).",
     request: z.object({}),
     response: z.object({ url: z.string() }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const config = await getGoogleOAuthConfig(db);
       if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
+      /* Flow-start throttle (audit H3): this action is
+         unauthenticated, so an unthrottled caller could mint
+         states (and fill the states table) without limit. */
+      if ((await readWindowCount(db, "googleauth:starts", HOUR_MS)) >= GOOGLE_AUTH_STARTS_MAX_PER_HOUR) {
+        throw new Error("Too many Google sign-in attempts right now — try again in a few minutes, or use your email and password.");
+      }
+      await bumpWindowCount(db, "googleauth:starts", HOUR_MS);
       /* Opportunistic cleanup of expired states, then mint a fresh
          single-use state + nonce pair for this attempt. */
       await db.delete(schema.googleOauthStates)
@@ -2231,7 +3047,7 @@ export const Actions = {
   }),
 
   googleSignIn: defineAction({
-    description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token with Google (audience, issuer, expiry, verified email and nonce are all checked), then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message and counts toward the login rate limit.",
+    description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token with Google (audience, issuer, expiry, verified email and nonce are all checked), then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message. Failures count against a bucket keyed by the presented state (audit H3), never a global bucket — forged callbacks can no longer lock Google sign-in for everyone.",
     request: z.object({
       code: z.string().min(1).max(4096),
       state: z.string().min(1).max(200),
@@ -2241,22 +3057,27 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const config = await getGoogleOAuthConfig(db);
       if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
-      /* Rate limiting (issue 10) applies to Google callbacks too:
-         five failed callbacks inside 15 minutes locks the flow for
-         15 minutes, exactly like five failed password sign-ins. */
+      /* Rate limiting, per state (audit H3): this callback's
+         failures count against a bucket keyed by the hash of the
+         state it presented. Five failures lock THAT bucket — a
+         forged or replayed state locks only itself out, and a
+         legitimate user always arrives with a fresh state from
+         startGoogleAuth, so forged callbacks can no longer lock
+         Google sign-in for everyone. */
+      const stateHash = await sha256Hex(args.state);
+      const bucket = `${GOOGLE_CALLBACK_BUCKET_PREFIX}${stateHash.slice(0, 24)}`;
       const bucketRows = await db.select().from(schema.loginAttempts)
-        .where(eq(schema.loginAttempts.email, GOOGLE_CALLBACK_BUCKET)).limit(1);
+        .where(eq(schema.loginAttempts.email, bucket)).limit(1);
       if (bucketRows[0]?.lockedUntil && bucketRows[0].lockedUntil.getTime() > now()) {
         throw new Error(LOGIN_LOCKED_MESSAGE);
       }
       const fail = async (): Promise<never> => {
-        await recordLoginFailure(db, GOOGLE_CALLBACK_BUCKET);
+        await recordLoginFailure(db, bucket);
         throw new Error(GOOGLE_FAILED_MESSAGE);
       };
       /* State first: it must be one startGoogleAuth minted, unexpired
          and unused. It is consumed (deleted) before the exchange, so
          no callback — successful or not — can ever be replayed. */
-      const stateHash = await sha256Hex(args.state);
       const stateRows = await db.select().from(schema.googleOauthStates)
         .where(eq(schema.googleOauthStates.stateHash, stateHash)).limit(1);
       const stateRow = stateRows[0];
@@ -2309,7 +3130,7 @@ export const Actions = {
       ctx.invalidateQueries();
       const p = outcome.profile;
       return {
-        profile: { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider },
+        profile: profileOut(p),
         sessionToken: session.token, sessionExpiresAt: session.expiresAt,
         seeded: outcome.seeded, needsRealUpgrade,
       };
@@ -2317,46 +3138,54 @@ export const Actions = {
   }),
 
   getGoogleSettings: defineAction({
-    description: "Google Sign-In settings: reports whether Google sign-in is configured, the OAuth client ID and the redirect URI (both safe to show — the client ID is public by design in OAuth). The client secret is never returned — only whether one is saved.",
+    description: "Google Sign-In settings: reports whether Google sign-in is configured and whether the caller is the app owner. The owner also sees the OAuth client ID and redirect URI (the client ID is public by design in OAuth); non-owners see only the configured state. The client secret is never returned — only whether one is saved.",
     request: z.object({ ...authFields }),
     response: z.object({
       configured: z.boolean(),
       clientId: z.string(),
       redirectUri: z.string(),
       secretConfigured: z.boolean(),
+      isOwner: z.boolean(),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args);
+      const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const clientId = (await getSetting(db, GOOGLE_CLIENT_ID_SETTING)) ?? "";
       const redirectUri = (await getSetting(db, GOOGLE_REDIRECT_URI_SETTING)) ?? "";
       const secret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      const owner = await isOwner(db, userId);
       return {
         configured: Boolean(clientId && redirectUri && secret),
-        clientId, redirectUri, secretConfigured: Boolean(secret),
+        /* The values are the owner's to manage; everyone else gets
+           the configured state and nothing more (audit C1). */
+        clientId: owner ? clientId : "",
+        redirectUri: owner ? redirectUri : "",
+        secretConfigured: Boolean(secret),
+        isOwner: owner,
       };
     },
   }),
 
   saveGoogleSettings: defineAction({
-    description: "Google Sign-In settings: saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all.",
+    description: "Google Sign-In settings (owner-only, password re-confirmed, audit-logged): saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). The redirect URI must be one of this app's own addresses (vesh.in or localhost) — anything else is refused. All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all.",
     request: z.object({
       ...authFields,
+      password: z.string().min(1).max(200),
       clientId: z.string().min(10).max(200),
       clientSecret: z.string().max(200).optional(),
       redirectUri: z.string().url().max(500),
     }),
     response: z.object({ ok: z.literal(true), configured: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
-      await requireAuth(ctx, args);
+      const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       const clientId = args.clientId.trim();
       if (!clientId.endsWith(".apps.googleusercontent.com")) {
         throw new Error("That doesn't look like a Google OAuth client ID — it ends in .apps.googleusercontent.com. Nothing was saved.");
       }
       const redirectUri = args.redirectUri.trim();
-      if (!redirectUri.startsWith("https://") && !redirectUri.startsWith("http://localhost")) {
-        throw new Error("The redirect URI must start with https:// (or http://localhost for local testing) — Google requires the same value in the Cloud Console. Nothing was saved.");
+      if (!isAllowedRedirectUri(redirectUri)) {
+        throw new Error("That redirect URI isn't one of this app's own addresses — only the app's own site (vesh.in) or localhost can be saved, so a swapped OAuth client can't send sign-ins somewhere else. Nothing was saved.");
       }
       const newSecret = args.clientSecret?.trim() ?? "";
       const existingSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
@@ -2366,56 +3195,65 @@ export const Actions = {
       await setSetting(db, GOOGLE_CLIENT_ID_SETTING, clientId);
       await setSetting(db, GOOGLE_REDIRECT_URI_SETTING, redirectUri);
       if (newSecret) await setSetting(db, GOOGLE_CLIENT_SECRET_SETTING, newSecret);
+      await logConfigChange(db, owner, newSecret
+        ? "Saved Google sign-in settings (client ID, redirect URI and client secret)"
+        : "Saved Google sign-in settings (client ID and redirect URI; secret unchanged)");
       ctx.invalidateQueries();
       return { ok: true, configured: true };
     },
   }),
 
   removeGoogleSettings: defineAction({
-    description: "Google Sign-In settings: removes the stored Google OAuth client ID, secret and redirect URI, turning Google sign-in off (the login screen goes back to “Google sign-in isn't set up yet”). Accounts already created or linked through Google are untouched.",
-    request: z.object({ ...authFields }),
+    description: "Google Sign-In settings (owner-only, password re-confirmed, audit-logged): removes the stored Google OAuth client ID, secret and redirect URI, turning Google sign-in off (the login screen goes back to “Google sign-in isn't set up yet”). Accounts already created or linked through Google are untouched.",
+    request: z.object({ ...authFields, password: z.string().min(1).max(200) }),
     response: z.object({ ok: z.literal(true), configured: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
-      await requireAuth(ctx, args);
+      const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_CLIENT_ID_SETTING));
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_CLIENT_SECRET_SETTING));
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GOOGLE_REDIRECT_URI_SETTING));
+      await logConfigChange(db, owner, "Removed Google sign-in settings (sign-in turned off)");
       ctx.invalidateQueries();
       return { ok: true, configured: false };
     },
   }),
 
   getEmailSettings: defineAction({
-    description: "Email settings: reports whether password-reset email via Resend is configured, plus the saved From address (safe to show — it's the public sender address). The Resend API key is never returned — only whether one is saved.",
+    description: "Email settings: reports whether password-reset email via Resend is configured and whether the caller is the app owner. The owner also sees the saved From address (the public sender address); non-owners see only the configured state. The Resend API key is never returned — only whether one is saved.",
     request: z.object({ ...authFields }),
     response: z.object({
       configured: z.boolean(),
       fromAddress: z.string(),
       keyConfigured: z.boolean(),
+      isOwner: z.boolean(),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args);
+      const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const fromAddress = (await getSetting(db, RESEND_FROM_SETTING)) ?? "";
       const key = await getSetting(db, RESEND_API_KEY_SETTING);
+      const owner = await isOwner(db, userId);
       return {
         configured: Boolean(fromAddress && key),
-        fromAddress, keyConfigured: Boolean(key),
+        fromAddress: owner ? fromAddress : "",
+        keyConfigured: Boolean(key),
+        isOwner: owner,
       };
     },
   }),
 
   saveEmailSettings: defineAction({
-    description: "Email settings: saves the Resend API key and From address server-side (app_settings) for password-reset email on a standalone server. A newly pasted key is verified against Resend before it is stored — a rejected key is not saved; re-saving with the key left blank keeps the key already stored. The key is never returned by any action.",
+    description: "Email settings (owner-only, password re-confirmed, audit-logged): saves the Resend API key and From address server-side (app_settings) for password-reset email on a standalone server. A newly pasted key is verified against Resend before it is stored — a rejected key is not saved; re-saving with the key left blank keeps the key already stored. The key is never returned by any action.",
     request: z.object({
       ...authFields,
+      password: z.string().min(1).max(200),
       apiKey: z.string().max(200).optional(),
       fromAddress: z.string().min(3).max(320),
     }),
     response: z.object({ ok: z.literal(true), configured: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
-      await requireAuth(ctx, args);
+      const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       const from = parseFromAddress(args.fromAddress);
       if (!from) {
@@ -2444,27 +3282,31 @@ export const Actions = {
         await setSetting(db, RESEND_API_KEY_SETTING, newKey);
       }
       await setSetting(db, RESEND_FROM_SETTING, from);
+      await logConfigChange(db, owner, newKey
+        ? "Saved email settings (Resend API key and From address)"
+        : "Saved email settings (From address; Resend key unchanged)");
       ctx.invalidateQueries();
       return { ok: true, configured: true };
     },
   }),
 
   removeEmailSettings: defineAction({
-    description: "Email settings: removes the stored Resend API key and From address. On a standalone server, password-reset codes then record “no-email-channel” again (the hosted app's agent-Gmail path is unaffected).",
-    request: z.object({ ...authFields }),
+    description: "Email settings (owner-only, password re-confirmed, audit-logged): removes the stored Resend API key and From address. On a standalone server, password-reset codes then record “no-email-channel” again (the hosted app's agent-Gmail path is unaffected).",
+    request: z.object({ ...authFields, password: z.string().min(1).max(200) }),
     response: z.object({ ok: z.literal(true), configured: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
-      await requireAuth(ctx, args);
+      const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, RESEND_API_KEY_SETTING));
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, RESEND_FROM_SETTING));
+      await logConfigChange(db, owner, "Removed email settings (Resend key and From address)");
       ctx.invalidateQueries();
       return { ok: true, configured: false };
     },
   }),
 
   requestPasswordReset: defineAction({
-    description: "Password reset, step 1: if a password account exists for the email, generates a 6-digit reset code (only its SHA-256 hash is stored; it expires in 10 minutes and works once) and emails it — through the user's agent via Gmail on the hosted app, or through Resend on a standalone server when Email Settings are configured (otherwise the row honestly records “no-email-channel”). The response is always the same generic success, so it never reveals whether an account exists.",
+    description: "Password reset, step 1: if a password account exists for the email, generates a 6-digit reset code (only its SHA-256 hash is stored; it expires in 10 minutes and works once) and emails it — through the user's agent via Gmail on the hosted app, or through Resend on a standalone server when Email Settings are configured (otherwise the row honestly records “no-email-channel”). The response is always the same generic success, so it never reveals whether an account exists. Requests are throttled (audit H2): at most 5 codes are minted per email per rolling hour, and while a code is still live it is never re-minted or re-emailed — further requests return the same generic success and send nothing, so reset requests can't be used to email-bomb an address or kill an in-flight code.",
     request: z.object({ email: z.string().email().max(120) }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -2487,62 +3329,34 @@ export const Actions = {
         const locked = Boolean(attemptRows[0]?.lockedUntil && attemptRows[0].lockedUntil.getTime() > now());
         const existingRows = await db.select().from(schema.passwordResets)
           .where(eq(schema.passwordResets.email, email)).limit(1);
-        /* A code requested less than a minute ago is still fresh —
-           don't mint (and mail) another one yet. */
-        const tooSoon = Boolean(existingRows[0] && now() - existingRows[0].createdAt.getTime() < 60_000);
-        if (!locked && !tooSoon) {
-          const rand = new Uint32Array(1);
-          crypto.getRandomValues(rand);
-          const code = String(100_000 + ((rand[0] ?? 0) % 900_000));
-          const codeHash = await sha256Hex(code);
-          const createdAt = new Date();
-          const expiresAt = new Date(now() + RESET_CODE_TTL_MS);
-          await db.insert(schema.passwordResets).values({
-            email, codeHash, expiresAt, createdAt, delivery: "queued",
-          }).onConflictDoUpdate({
-            target: schema.passwordResets.email,
-            set: { codeHash, expiresAt, createdAt, delivery: "queued" },
+        /* A live code is never re-minted (audit H2): while an
+           unexpired code exists for this email the requester
+           already holds a working code, so this request mints
+           nothing, emails nothing and doesn't even spend throttle
+           budget — re-requesting can't kill the in-flight code or
+           spam the inbox. */
+        const liveCode = Boolean(existingRows[0] && existingRows[0].expiresAt.getTime() > now());
+        /* Request throttle (audit H2): at most RESET_REQ_MAX_PER_HOUR
+           mints per email per rolling hour. Past the cap the
+           response stays the same generic success — no new code,
+           no new email, and (on the hosted app) no new agent Gmail
+           task is spawned. */
+        const reqKey = `resetreq:${email}`;
+        const overCap = !liveCode
+          && (await readWindowCount(db, reqKey, HOUR_MS)) >= RESET_REQ_MAX_PER_HOUR;
+        if (!locked && !liveCode && !overCap) {
+          await bumpWindowCount(db, reqKey, HOUR_MS);
+          const code = await mintCode(db, schema.passwordResets, email);
+          /* How the email is sent depends on where this server runs
+             (see deliverCodeEmail): the user's own agent through
+             Gmail on the hosted app, Resend on a standalone server
+             when configured, "no-email-channel" when neither exists.
+             The delivery status is recorded on the row for honest
+             reporting, never exposed in the response — a failed send
+             looks exactly like a sent one. */
+          const delivery = await deliverCodeEmail(ctx, db, {
+            to: email, name: profile.name, code, purpose: "reset",
           });
-          /* How the email is sent depends on where this server runs.
-             Hosted app: the user's own agent sends it through the
-             connected Gmail account (the declared send channel); the
-             action only queues it. Standalone server (no agent —
-             e.g. the Render deploy): the code goes out through
-             Resend when Email Settings are configured, and records
-             "no-email-channel" when they aren't. Either way the
-             delivery status is recorded on the row for honest
-             reporting, never exposed in the response — a failed
-             send looks exactly like a sent one. */
-          let delivery: string;
-          if (typeof ctx.agent?.spawnTask === "function") {
-            delivery = "task-failed";
-            try {
-              const task = await ctx.agent.spawnTask(
-                [
-                  "Send ONE password-reset email for the WearWise wardrobe app, then stop.",
-                  "Use the Gmail connector (users.messages.send) to send an email from the user's connected Gmail account with exactly this content:",
-                  "",
-                  `To: ${email}`,
-                  "Subject: Your WearWise password reset code",
-                  "Body:",
-                  `Hi ${profile.name},`,
-                  "",
-                  `Your WearWise password reset code is: ${code}`,
-                  "",
-                  "Enter this code in the WearWise app within 10 minutes to set a new password. The code works once.",
-                  "",
-                  "If you didn't ask to reset your password, you can ignore this email — your password stays unchanged.",
-                  "",
-                  "— WearWise",
-                  "",
-                  "Do not send any other email, do not change anything else, and do not repeat the code anywhere else.",
-                ].join("\n"),
-              );
-              delivery = task && task.ok === false ? "task-failed" : "task-started";
-            } catch { delivery = "task-failed"; }
-          } else {
-            delivery = await sendResetCodeViaResend(db, email, profile.name, code);
-          }
           await db.update(schema.passwordResets).set({ delivery })
             .where(eq(schema.passwordResets.email, email));
         }
@@ -2601,23 +3415,26 @@ export const Actions = {
   }),
 
   getVisionSettings: defineAction({
-    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan. The key itself is stored server-side and is never returned — only this boolean ever reaches the client.",
+    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan, and whether the caller is the app owner (only the owner sees the save/remove form). The key itself is stored server-side and is never returned — only this boolean ever reaches the client.",
     request: z.object({ ...authFields }),
-    response: z.object({ configured: z.boolean(), provider: z.string() }),
+    response: z.object({ configured: z.boolean(), provider: z.string(), isOwner: z.boolean() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args);
+      const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const key = await getSetting(db, GEMINI_KEY_SETTING);
-      return { configured: Boolean(key), provider: "Google Gemini vision" };
+      return {
+        configured: Boolean(key), provider: "Google Gemini vision",
+        isOwner: await isOwner(db, userId),
+      };
     },
   }),
 
   saveVisionKey: defineAction({
-    description: "AI Scan settings: saves the user's Google Gemini API key server-side (app_settings) after verifying it against Google's API — a rejected key is not stored. The key is never returned by any action and never enters the client bundle.",
-    request: z.object({ ...authFields, apiKey: z.string().min(20).max(200) }),
+    description: "AI Scan settings (owner-only, password re-confirmed, audit-logged): saves the app's Google Gemini API key server-side (app_settings) after verifying it against Google's API — a rejected key is not stored. The key is never returned by any action and never enters the client bundle.",
+    request: z.object({ ...authFields, password: z.string().min(1).max(200), apiKey: z.string().min(20).max(200) }),
     response: z.object({ ok: z.literal(true), configured: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
-      await requireAuth(ctx, args);
+      const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       const apiKey = args.apiKey.trim();
       /* Verify before storing: ask Google for the model the scan
@@ -2641,21 +3458,112 @@ export const Actions = {
         throw new Error("Google rejected that key — check you copied the whole Gemini API key and try again. Nothing was saved.");
       }
       await setSetting(db, GEMINI_KEY_SETTING, apiKey);
+      await logConfigChange(db, owner, "Saved the Gemini API key (AI scan)");
       ctx.invalidateQueries();
       return { ok: true, configured: true };
     },
   }),
 
   removeVisionKey: defineAction({
-    description: "AI Scan settings: removes the stored Gemini API key, returning the scan to its honest starting-guess behaviour.",
-    request: z.object({ ...authFields }),
+    description: "AI Scan settings (owner-only, password re-confirmed, audit-logged): removes the stored Gemini API key, returning the scan to its honest starting-guess behaviour.",
+    request: z.object({ ...authFields, password: z.string().min(1).max(200) }),
     response: z.object({ ok: z.literal(true), configured: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
-      await requireAuth(ctx, args);
+      const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, GEMINI_KEY_SETTING));
+      await logConfigChange(db, owner, "Removed the Gemini API key (AI scan)");
       ctx.invalidateQueries();
       return { ok: true, configured: false };
+    },
+  }),
+
+  unlinkGoogle: defineAction({
+    description: "Unlinks Google from the caller's own account: clears the stored Google subject id, so “Continue with Google” no longer signs into this account (a future Google sign-in with the same verified email can link it again). An account whose ONLY sign-in method is Google (no password) cannot unlink — that would lock it out permanently — and an account with no Google link gets a plain refusal.",
+    request: z.object({ ...authFields }),
+    response: z.object({ ok: z.literal(true), googleLinked: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; googleLinked: boolean }> {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.id, userId)).limit(1);
+      const profile = rows[0];
+      if (!profile || !profile.googleSub) {
+        throw new Error("Google isn't linked to this account — there's nothing to unlink.");
+      }
+      if (!profile.passwordHash) {
+        throw new Error("Google is this account's only sign-in method, so it can't be unlinked — unlinking would lock the account permanently.");
+      }
+      await db.update(schema.profiles).set({ googleSub: null })
+        .where(eq(schema.profiles.id, userId));
+      ctx.invalidateQueries();
+      return { ok: true, googleLinked: false };
+    },
+  }),
+
+  getOwnerStatus: defineAction({
+    description: "Reports whether the signed-in caller is the app owner (the one account allowed to manage the app's global provider settings). A boolean only — the owner's identity is not exposed to non-owners.",
+    request: z.object({ ...authFields }),
+    response: z.object({ isOwner: z.boolean() }),
+    async handler(ctx, args) {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      return { isOwner: await isOwner(db, userId) };
+    },
+  }),
+
+  getConfigAuditLog: defineAction({
+    description: "Owner-only: the most recent global-config changes (provider secrets, grievance contact) — who made each change, what changed and when. Secret values are never logged, so none can be returned. Non-owners are refused.",
+    request: z.object({ ...authFields }),
+    response: z.object({
+      entries: z.array(z.object({
+        id: z.number(), actorEmail: z.string(), change: z.string(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      if (!(await isOwner(db, userId))) throw new Error(OWNER_ONLY_MESSAGE);
+      const rows = await db.select().from(schema.configAuditLog)
+        .orderBy(desc(schema.configAuditLog.id)).limit(50);
+      return {
+        entries: rows.map((r) => ({
+          id: r.id, actorEmail: r.actorEmail, change: r.change,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  getGrievanceContact: defineAction({
+    description: "The grievance officer contact shown on the Privacy Policy page: the owner-set email address, or the built-in placeholder (flagged as such) until the owner replaces it. Public by design — it is a contact address for data requests and complaints, shown to signed-out visitors too.",
+    request: z.object({}),
+    response: z.object({ email: z.string(), isPlaceholder: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const saved = await getSetting(db, GRIEVANCE_EMAIL_SETTING);
+      return saved
+        ? { email: saved, isPlaceholder: false }
+        : { email: GRIEVANCE_EMAIL_PLACEHOLDER, isPlaceholder: true };
+    },
+  }),
+
+  saveGrievanceContact: defineAction({
+    description: "Owner-only (password re-confirmed, audit-logged): sets the grievance officer contact email shown on the Privacy Policy page, replacing the placeholder. This is a public contact address, not a secret.",
+    request: z.object({
+      ...authFields,
+      password: z.string().min(1).max(200),
+      email: z.string().email().max(200),
+    }),
+    response: z.object({ ok: z.literal(true), email: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; email: string }> {
+      const owner = await requireOwner(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      await setSetting(db, GRIEVANCE_EMAIL_SETTING, email);
+      await logConfigChange(db, owner, `Set the grievance contact email to ${email}`);
+      ctx.invalidateQueries();
+      return { ok: true, email };
     },
   }),
 
@@ -2699,7 +3607,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
       const p = rows[0];
-      return { profile: p ? { id: p.id, name: p.name, email: p.email, authProvider: p.authProvider } : null };
+      return { profile: p ? profileOut(p) : null };
     },
   }),
 
@@ -2714,7 +3622,7 @@ export const Actions = {
   }),
 
   addItem: defineAction({
-    description: "Adds a clothing item to the user's wardrobe.",
+    description: "Adds a clothing item to the user's wardrobe. Per-account quota (audit H8): a wardrobe holds at most 500 pieces — at the cap the add is refused with a clear message rather than growing the table without bound.",
     request: z.object({
       ...authFields,
       brand: z.string().max(60).default(""),
@@ -2745,6 +3653,11 @@ export const Actions = {
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
+      const existingCount = await db.select({ id: schema.wardrobeItems.id })
+        .from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
+      if (existingCount.length >= MAX_WARDROBE_ITEMS) {
+        throw new Error(`Your wardrobe is at its ${MAX_WARDROBE_ITEMS}-piece limit — remove a piece you're done with before adding another.`);
+      }
       const photoBlobKey = args.photo ? await storePhoto(ctx, userId, args.photo) : null;
       const rows = await db.insert(schema.wardrobeItems).values({
         userId: userId, brand: args.brand, productUrl: args.productUrl, retailer: args.retailer,
@@ -2865,6 +3778,7 @@ export const Actions = {
         }
       }
       await db.insert(schema.feedback).values({ userId: userId, kind: "worn", detail: `Wore ${args.itemIds.length} pieces` });
+      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -2953,7 +3867,7 @@ export const Actions = {
   }),
 
   saveOutfit: defineAction({
-    description: "Saves a generated outfit to the user's collection.",
+    description: "Saves a generated outfit to the user's collection. Per-account quota (audit H8): at most 200 saved outfits — at the cap the save is refused with a clear message.",
     request: z.object({
       ...authFields,
       title: z.string().min(1).max(90),
@@ -2966,11 +3880,17 @@ export const Actions = {
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
+      const existingCount = await db.select({ id: schema.savedOutfits.id })
+        .from(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
+      if (existingCount.length >= MAX_SAVED_OUTFITS) {
+        throw new Error(`You've saved ${MAX_SAVED_OUTFITS} outfits — that's the collection limit. Delete one you no longer need before saving another.`);
+      }
       const rows = await db.insert(schema.savedOutfits).values({
         userId: userId, title: args.title, itemIds: JSON.stringify(args.itemIds),
         occasion: args.occasion, matchScore: args.matchScore, explanation: args.explanation,
       }).returning({ id: schema.savedOutfits.id });
       await db.insert(schema.feedback).values({ userId: userId, kind: "saved", detail: args.title });
+      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
       const row = rows[0];
       if (!row) throw new Error("saveOutfit failed");
       ctx.invalidateQueries();
@@ -3024,7 +3944,7 @@ export const Actions = {
   }),
 
   analyzeClothing: defineAction({
-    description: "Clothing scan. With a Gemini API key configured (Profile → AI Scan settings) and a photo supplied, the photo goes to Google Gemini vision and the result is its real reading of the garment (source \"vision\"). Otherwise this is the starting-guess scan: category/colour/pattern/material/style/season suggested from the filename or a chosen sample (source \"guess\"). Either way the result is a draft the user reviews and edits before adding — no confidence score is claimed.",
+    description: "Clothing scan. With a Gemini API key configured (Profile → AI Scan settings) and a photo supplied, the photo goes to Google Gemini vision and the result is its real reading of the garment (source \"vision\"). Otherwise this is the starting-guess scan: category/colour/pattern/material/style/season suggested from the filename or a chosen sample (source \"guess\"). Either way the result is a draft the user reviews and edits before adding — no confidence score is claimed. Vision calls are capped per account (audit H7): 20 per day shared with Snap & Style, with a 15-second cooldown between calls — hitting the cap or the cooldown returns the starting guess with the reason stated in providerNote, and no Gemini call is made.",
     request: z.object({
       ...authFields,
       hint: z.string().max(120).default(""),
@@ -3048,7 +3968,7 @@ export const Actions = {
       providerNote: z.string(),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args); /* gate only — the scan reads no user rows */
+      const userId = await requireAuth(ctx, args);
       const samples = [
         { name: "H&M Navy Oversized Shirt", category: "Shirt", slot: "top", color: "Navy", colorHex: "#24365e", pattern: "Solid", material: "Cotton Poplin", style: "Casual", fit: "Oversized", season: "All Season", formality: 2, suggestedPrice: 1699, imageKey: "hero" as string | null },
         { name: "Zara Cream Overshirt", category: "Overshirt", slot: "outerwear", color: "Cream", colorHex: "#e7dcc3", pattern: "Solid", material: "Cotton Twill", style: "Minimal", fit: "Relaxed", season: "All Season", formality: 2, suggestedPrice: 2499, imageKey: "overshirt" as string | null },
@@ -3089,13 +4009,31 @@ export const Actions = {
             decoded = { bytes: d.bytes, contentType: d.sniffed.contentType };
           } catch { decoded = null; }
           if (decoded && ["image/jpeg", "image/png", "image/webp"].includes(decoded.contentType)) {
-            const vision = await geminiVisionDetect(apiKey, decoded.bytes, decoded.contentType, sample);
-            if (vision) {
-              detected = { ...vision, occasions: occasionsForFormality(vision.formality), suggestedMrp: null as number | null };
-              source = "vision";
-              providerNote = "Read from your photo by Google Gemini vision — still check & fix before you add.";
+            /* Vision budget (audit H7): the owner's one Gemini key
+               serves every account, so calls are capped per account
+               — 20/day, 15s apart, demo included. A capped account
+               gets the starting guess with the limit stated, never
+               a silent Gemini call. */
+            const gate = await visionGate(db, userId);
+            if (gate === "daily") {
+              providerNote = `${VISION_DAILY_MESSAGE} This result is the starting guess — check & fix before you add.`;
+            } else if (gate === "cooldown") {
+              /* Not an error: bulk uploads scan photos back-to-back,
+                 so a hard refusal would break the queue. The photo
+                 simply isn't read this time — the guess (plus the
+                 browser's pixel colour read) carries the entry, and
+                 the note says why. */
+              providerNote = `${VISION_COOLDOWN_MESSAGE} This result is the starting guess — check & fix before you add.`;
             } else {
-              providerNote = "Gemini vision didn't answer for this photo, so this is the filename starting guess — check & fix before you add.";
+              await recordVisionCall(db, userId);
+              const vision = await geminiVisionDetect(apiKey, decoded.bytes, decoded.contentType, sample);
+              if (vision) {
+                detected = { ...vision, occasions: occasionsForFormality(vision.formality), suggestedMrp: null as number | null };
+                source = "vision";
+                providerNote = "Read from your photo by Google Gemini vision — still check & fix before you add.";
+              } else {
+                providerNote = "Gemini vision didn't answer for this photo, so this is the filename starting guess — check & fix before you add.";
+              }
             }
           } else {
             providerNote = "That photo couldn't be sent to Gemini vision, so this is the filename starting guess — check & fix before you add.";
@@ -3196,6 +4134,10 @@ export const Actions = {
       }).returning({ id: schema.buyAnalyses.id });
       const row = rows[0];
       if (!row) throw new Error("analyzePurchase failed");
+      /* Retention (audit H8): only the newest MAX_BUY_ANALYSES_KEPT
+         analyses per account are kept — the history the UI shows is
+         recent by design, and the table can't grow without bound. */
+      await trimUserRows(db, "buy_analyses", userId, MAX_BUY_ANALYSES_KEPT);
       ctx.invalidateQueries();
       const analysisMrp = args.mrp && args.mrp > args.price ? args.mrp : null;
       return {
@@ -3562,11 +4504,15 @@ export const Actions = {
   }),
 
   analyzeOutfitPhoto: defineAction({
-    description: "Snap & Style (analyzeOutfit): scores a photographed outfit and returns clickable improvement suggestions anchored on pieces the user actually owns.",
+    description: "Snap & Style (analyzeOutfit): scores an outfit and returns clickable improvement suggestions anchored on pieces the user actually owns. When the user uploads a photo AND a Gemini key is configured, the photo itself is sent to Gemini vision and the score reads the photographed outfit (source \"vision\", audit H5) — drawing on the same per-account daily vision budget as the clothing scan. With no photo, no key, or a failed vision call, the score is the sample/style score for a look assembled from the user's wardrobe (source \"sample\") and providerNote says so plainly — the result never claims the photo was analysed when it wasn't.",
     request: z.object({
       ...authFields,
       hint: z.string().max(120).default(""),
       sampleIndex: z.number().int().min(0).max(11).default(0),
+      /* The outfit photo itself (same validated shape as the
+         clothing scan). Sent onward to Gemini only when a key is
+         configured; never stored by this action. */
+      photo: photoArg.nullable().default(null),
     }),
     response: z.object({
       score: z.number(),
@@ -3578,6 +4524,11 @@ export const Actions = {
       })),
       look: z.array(itemSchema),
       steps: z.array(z.string()),
+      /* Which path produced the score — the UI labels the result
+         from it, so a sample score is never presented as a photo
+         reading. */
+      source: z.enum(["vision", "sample"]),
+      providerNote: z.string(),
     }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
@@ -3595,12 +4546,54 @@ export const Actions = {
       const s = pickSlot("shoes", 2);
       if (s) look.push(s);
       const variance = (seed * 7) % 9;
-      const breakdown = [
+      let breakdown = [
         { label: "Color", score: Math.min(96, 84 + variance) },
         { label: "Fit", score: Math.max(62, 78 - (seed % 4)) },
         { label: "Occasion", score: Math.min(95, 85 + (seed % 5)) },
         { label: "Style", score: Math.min(94, 79 + variance) },
       ];
+      let analysis = "The colors work well together, but the outfit could benefit from a stronger contrast. The fit reads relaxed and intentional — one brighter or more structured piece would sharpen it.";
+      /* Which path produced the score (audit H5). The sample/style
+         score is the default; the vision path replaces breakdown +
+         analysis only when a photo was actually read by Gemini. */
+      let source: "vision" | "sample" = "sample";
+      let providerNote = args.photo
+        ? "Sample/style score — your photo wasn't read by a vision model, so this scores a look assembled from your wardrobe, not the photo."
+        : "Sample look score — this scores a look assembled from your wardrobe. Upload a photo of the outfit you're wearing to score that instead.";
+      let steps = ["Assembling a look from your wardrobe", "Scoring colour, fit & occasion", "Finding upgrades you already own"];
+      if (args.photo) {
+        const db = ctx.db<typeof schema>();
+        const apiKey = await getSetting(db, GEMINI_KEY_SETTING);
+        if (apiKey) {
+          let decoded: { bytes: Uint8Array; contentType: string } | null = null;
+          try {
+            const d = decodePhotoBytes(args.photo);
+            decoded = { bytes: d.bytes, contentType: d.sniffed.contentType };
+          } catch { decoded = null; }
+          if (decoded && ["image/jpeg", "image/png", "image/webp"].includes(decoded.contentType)) {
+            const gate = await visionGate(db, userId);
+            if (gate === "daily") {
+              providerNote = `${VISION_DAILY_MESSAGE} This is the sample/style score instead — it scores a look from your wardrobe, not your photo.`;
+            } else if (gate === "cooldown") {
+              providerNote = `${VISION_COOLDOWN_MESSAGE} This is the sample/style score instead — it scores a look from your wardrobe, not your photo.`;
+            } else {
+              await recordVisionCall(db, userId);
+              const vision = await geminiOutfitScore(apiKey, decoded.bytes, decoded.contentType);
+              if (vision) {
+                breakdown = vision.breakdown;
+                analysis = vision.analysis;
+                source = "vision";
+                providerNote = "Scored from your photo by Google Gemini vision — the score reads the outfit in the photo. The upgrade suggestions below still come from your own wardrobe.";
+                steps = ["Reading your outfit photo with Gemini vision", "Scoring colour, fit & occasion from the photo", "Finding upgrades you already own"];
+              } else {
+                providerNote = "Gemini vision didn't answer for this photo, so this is the sample/style score — a look from your wardrobe, not a read of the photo.";
+              }
+            }
+          } else {
+            providerNote = "That photo couldn't be sent to Gemini vision, so this is the sample/style score — a look from your wardrobe, not a read of the photo.";
+          }
+        }
+      }
       const score = Math.round(breakdown.reduce((a, x) => a + x.score, 0) / breakdown.length);
       const whiteShoes = items.find((i) => i.slot === "shoes" && i.color.toLowerCase() === "white")
         ?? items.filter((i) => i.slot === "shoes").sort((a, b) => b.wornCount - a.wornCount)[0] ?? null;
@@ -3624,10 +4617,12 @@ export const Actions = {
       return {
         score,
         breakdown,
-        analysis: "The colors work well together, but the outfit could benefit from a stronger contrast. The fit reads relaxed and intentional — one brighter or more structured piece would sharpen it.",
+        analysis,
         suggestions,
         look,
-        steps: ["Scanning your outfit photo", "Reading colours & fit", "Scoring against the occasion", "Finding upgrades you already own"],
+        steps,
+        source,
+        providerNote,
       };
     },
   }),
@@ -3938,7 +4933,7 @@ export const Actions = {
   }),
 
   recordFeedback: defineAction({
-    description: "Personalization Engine: stores outfit feedback (love / good / unsure / not my style) so WearWise learns the user's taste.",
+    description: "Personalization Engine: stores outfit feedback (love / good / unsure / not my style) so WearWise learns the user's taste. Retention (audit H8): only the newest 1000 feedback rows per account are kept.",
     request: z.object({
       ...authFields,
       rating: z.enum(["love", "good", "unsure", "not"]),
@@ -3949,6 +4944,7 @@ export const Actions = {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       await db.insert(schema.feedback).values({ userId: userId, kind: args.rating, detail: args.detail });
+      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
       const fb = await db.select().from(schema.feedback).where(eq(schema.feedback.userId, userId));
       // The learned note is derived from the ratings actually stored:
       // the style that appears most often in loved/liked outfit titles.
@@ -4044,6 +5040,12 @@ export const Actions = {
         userId: userId, kind: "worn",
         detail: `Wore ${args.itemIds.length} pieces${args.occasion ? ` for ${args.occasion}` : ""}${args.audience.trim() ? ` · seen by ${args.audience.trim()}` : ""}`,
       });
+      /* Retention (audit H8): wear history and feedback are kept
+         to a generous per-account window — Repeat Radar and the
+         Time Machine read recent history, and the tables can't
+         grow without bound. */
+      await trimUserRows(db, "wear_logs", userId, MAX_WEAR_LOGS_KEPT);
+      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
       ctx.invalidateQueries();
       return { ok: true, repeat };
     },
@@ -4243,6 +5245,7 @@ export const Actions = {
           .where(eq(schema.wardrobeItems.id, itemRow.id));
       }
       await db.insert(schema.feedback).values({ userId: userId, kind: "worn", detail: `7 Ways challenge — wore ${itemRow?.name ?? "challenge piece"} (day ${wearsLogged} of ${row.targetWears})` });
+      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
       ctx.invalidateQueries();
       return {
         ok: true, wearsLogged, streak, alreadyToday: false, completed,
@@ -4670,7 +5673,7 @@ export const Actions = {
   }),
 
   generateRunwayPlan: defineAction({
-    description: "Event Runway Planner: builds and saves a multi-day outfit plan for one event (Placement Week, College Fest, Wedding Week, Trip) — core pieces never headline twice until the wardrobe runs dry, every day is checked against its weather (live Open-Meteo forecast when reachable, else the demo reading — each day records its source), and the plan ships with a pack checklist of the real pieces used.",
+    description: "Event Runway Planner: builds and saves a multi-day outfit plan for one event (Placement Week, College Fest, Wedding Week, Trip) — core pieces never headline twice until the wardrobe runs dry, every day is checked against its weather (live Open-Meteo forecast when reachable, else the demo reading — each day records its source), and the plan ships with a pack checklist of the real pieces used. Per-account quota (audit H8): at most 50 saved runway plans.",
     request: z.object({
       ...authFields,
       eventType: z.enum(["Placement Week", "College Fest", "Wedding Week", "Trip"]),
@@ -4682,6 +5685,11 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const items = await loadItems(ctx, userId);
       const bundle = await getWeatherBundle(ctx);
+      const existingPlans = await db.select({ id: schema.runwayPlans.id })
+        .from(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId));
+      if (existingPlans.length >= MAX_RUNWAY_PLANS) {
+        throw new Error(`You've saved ${MAX_RUNWAY_PLANS} runway plans — that's the limit. Delete an old plan before generating another.`);
+      }
       const cfg = RUNWAY_EVENTS[args.eventType]!;
       const templates = cfg.days.slice(0, args.days);
       const usedCore = new Set<number>();
@@ -5501,6 +6509,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const detail = `${args.detail}${args.reason ? ` · Reason: ${args.reason}` : ""}`.slice(0, 240);
       await db.insert(schema.feedback).values({ userId: userId, kind: args.rating, detail });
+      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
       const fbRows = await db.select().from(schema.feedback).where(eq(schema.feedback.userId, userId));
       const items = await loadItems(ctx, userId);
       const weights = computePreferenceWeights(items, fbRows.map((r) => ({ kind: r.kind, detail: r.detail, createdAt: r.createdAt })));
@@ -5613,8 +6622,14 @@ export const Actions = {
   }),
 
   deleteAccount: defineAction({
-    description: "True account deletion (AUDIT issue 12): after confirmation — the account password, or for a Google account (which has no password) typing the account email — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) — and reports exactly what was deleted. The shared demo account cannot be deleted this way.",
-    request: z.object({ ...authFields, password: z.string().min(1).max(200) }),
+    description: "True account deletion (AUDIT issue 12; Google confirmation strengthened by audit H9): after confirmation — the account password for password accounts, or for a Google-only account (which has no password) the fresh 6-digit code emailed by requestDeleteAccountCode — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) — and reports exactly what was deleted. The shared demo account cannot be deleted this way.",
+    request: z.object({
+      ...authFields,
+      password: z.string().min(1).max(200),
+      /* Google-only accounts pass the emailed deletion code here
+         instead of a password (the password field is then ignored). */
+      code: z.string().min(1).max(12).optional(),
+    }),
     response: deleteAccountResponse,
     async handler(ctx, args): Promise<z.infer<typeof deleteAccountResponse>> {
       const userId = await requireAuth(ctx, args);
@@ -5628,16 +6643,37 @@ export const Actions = {
       }
       /* Confirmation is the gate: a stolen session alone must not be
          enough to erase an account. Password accounts confirm with
-         their password; a Google account has no password, so it
-         confirms by typing its own account email instead. */
+         their password. A Google-only account has no password, and
+         typing its own email was too weak (Profile shows the
+         address to the session itself), so it confirms with the
+         fresh 6-digit code requestDeleteAccountCode emailed to the
+         account address (audit H9) — wrong codes throttle exactly
+         like verification codes, 5 in 15 minutes locks for 15. */
       if (profile.passwordHash) {
         if (!(await verifyPassword(args.password, profile.passwordHash))) {
           throw new Error("Incorrect password — account not deleted.");
         }
       } else if (profile.authProvider === "google") {
-        if (args.password.trim().toLowerCase() !== profile.email) {
-          throw new Error("Type your account email exactly to confirm — account not deleted.");
+        const throttleKey = `delcode:${profile.email}`;
+        if (await registerThrottleLocked(db, throttleKey)) {
+          throw new Error("Too many deletion-code attempts — request a new code and try again in a few minutes.");
         }
+        const codeFail = async (): Promise<never> => {
+          await recordRegisterAttempt(db, throttleKey, REGISTER_MAX_PER_EMAIL);
+          throw new Error("That deletion code doesn't match or has expired — request a new code and try again. Account not deleted.");
+        };
+        if (!args.code) {
+          throw new Error("Enter the 6-digit code we emailed you to confirm deletion — account not deleted.");
+        }
+        const codeRows = await db.select().from(schema.deleteCodes)
+          .where(eq(schema.deleteCodes.email, profile.email)).limit(1);
+        const codeRow = codeRows[0];
+        if (!codeRow || codeRow.expiresAt.getTime() <= now()) return codeFail();
+        const givenHash = await sha256Hex(args.code.trim());
+        if (!codeMatches(givenHash, codeRow.codeHash)) return codeFail();
+        /* The code is single-use: consumed by this deletion (the
+           row is also swept below with the account's other rows). */
+        await db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, throttleKey));
       } else {
         throw new Error("Incorrect password — account not deleted.");
       }
@@ -5678,6 +6714,14 @@ export const Actions = {
       await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, profile.email));
       await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, profile.email));
       await db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, profile.email));
+      await db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, profile.email));
+      await db.delete(schema.deleteCodes).where(eq(schema.deleteCodes.email, profile.email));
+      /* If the deleted account was the app owner, ownership is
+         released: getOwnerId then adopts the earliest remaining
+         password account the next time it is consulted. */
+      if ((await getSetting(db, OWNER_SETTING)) === String(userId)) {
+        await db.delete(schema.appSettings).where(eq(schema.appSettings.key, OWNER_SETTING));
+      }
       await db.delete(schema.profiles).where(eq(schema.profiles.id, userId));
       ctx.invalidateQueries();
       return { ok: true, report };
