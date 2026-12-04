@@ -116,7 +116,14 @@ export const resetAttempts = sqliteTable("reset_attempts", {
    here, are never returned by any action (settings actions report
    only whether one is configured; the OAuth client ID — public by
    design in OAuth — is the one value a settings action may show),
-   and never enter the client bundle. */
+   and never enter the client bundle. The three provider secrets
+   (Gemini key, Google client secret, Resend key) are additionally
+   encrypted at rest (audit M2) whenever the server has a
+   VESH_SETTINGS_KEY environment variable: their stored values are
+   "enc:v1:…" AES-256-GCM ciphertext, decrypted transparently on
+   read by getSecretSetting; without that env key they remain
+   plaintext and the settings GETs report that honestly
+   (secretsEncrypted: false) so the owner sees the warning. */
 export const appSettings = sqliteTable("app_settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
@@ -165,6 +172,23 @@ export const emailVerifications = sqliteTable("email_verifications", {
    the send went). It lives in its OWN table so a deletion code can
    never be redeemed as a password-reset or verification code. */
 export const deleteCodes = sqliteTable("delete_codes", {
+  email: text("email").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  delivery: text("delivery").notNull().default("queued"),
+});
+
+/* Lockout unlock codes (migration 0017, audit M1): the escape hatch
+   for the per-email login / reset lockouts. When an email is locked
+   out, requestUnlockCode emails a fresh 6-digit code to the
+   account's address and redeemUnlockCode clears BOTH lockout
+   counters (login_attempts + reset_attempts) for that email. Same
+   shape and rules as the other code tables — only the SHA-256 hash
+   stored, 10-minute expiry, single-use, `delivery` records how the
+   send went — in its OWN table so an unlock code can never be
+   redeemed as a reset, verification or deletion code. */
+export const unlockCodes = sqliteTable("unlock_codes", {
   email: text("email").primaryKey(),
   codeHash: text("code_hash").notNull(),
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),

@@ -702,3 +702,225 @@ No migration: the vision counters and windows reuse
   `startGoogleAuth` not-set-up message), `deleteAccount`
   wrong-password refusal and the exact per-table report
   (24 wardrobe items, 5 wear logs, 1 session ended).
+
+## Hacker + lawyer audit (2026-12-03) — medium tier, first half: M1, M2, M3 FIXED
+
+The first three Medium findings were fixed the same day
+(migration 0017 for the `unlock_codes` table; M2's cryptography
+lives in a new privileged host module, `server/src/privileged.ts`).
+Verification ran against the real built server bundle in a local
+worker harness (the runtime's own worker + privileged CLI) on
+scratch copies of the sandbox DB — 100+ checks across four
+scenario runs — plus a daemon-sandbox smoke test of the new
+actions.
+
+- **M1 (Medium) — the login lockout could be weaponised against
+  a victim, with no way out: FIXED.** New `requestUnlockCode` /
+  `redeemUnlockCode`: when an email is locked out of sign-in or
+  reset, a 6-digit unlock code is emailed to the account's own
+  address (own `unlock_codes` table, same hashed / 10-minute /
+  single-use machinery and delivery channel as the other codes);
+  redeeming it clears BOTH lockout counters for the email. It
+  never signs anyone in and never changes the password. Verified:
+  5 failed logins locked the account (correct password refused);
+  the unlock code was minted; a wrong code failed generically
+  and the lock held; the correct code cleared `login_attempts`
+  and login worked again. Same for the reset lockout (correct
+  reset code refused while locked → unlock → the same reset code
+  redeemed → login with the new password worked). Nonexistent
+  and not-locked emails get the identical generic `{ok:true}`
+  with nothing minted; redeeming for an unknown email fails with
+  the same generic message. Minting is throttled like reset
+  requests (5/hour, live code never re-minted). No CAPTCHA was
+  added (none is available). NOT observed: the unlock email
+  landing in a real inbox (delivery is recorded server-side —
+  "task-failed" in the harness, where no agent/Gmail exists —
+  same limit as the other code emails).
+- **M2 (Medium) — provider secrets stored as plaintext in
+  `app_settings`: FIXED.** The Gemini key, Google client secret
+  and Resend key are now AES-256-GCM ciphertext
+  (`enc:v1:…`) under a key derived from the `VESH_SETTINGS_KEY`
+  environment variable. The crypto runs in the privileged host
+  module (actions are sandbox-forbidden from reading the
+  environment); the env key never enters the action worker, the
+  database or any response, and all secret reads/writes route
+  through `getSecretSetting` / `setSecretSetting`. Verified in
+  three phases: (A) no env key — a saved Google secret was
+  stored plaintext, the settings GETs reported
+  `secretsEncrypted:false`, Google sign-in read it as
+  configured, the demo account was refused the owner-only save
+  and the owner with a wrong password was refused; (B) env key
+  set — the phase-A plaintext secret was re-stored as
+  `enc:v1:` ciphertext on first read (migration-on-read) and
+  still read as configured, a newly saved secret was stored
+  encrypted and decrypted end-to-end (Google configured), no
+  secret value appeared in any GET response, and bogus Resend /
+  Gemini keys were still refused by their live provider probes
+  with nothing stored; (C) a different env key — the stored
+  secret read as not-configured and Google sign-in honestly
+  reported unconfigured, with no crash. With no env key the
+  behaviour stays plaintext BY DESIGN and Profile shows the
+  owner the "secrets are stored unencrypted — set
+  VESH_SETTINGS_KEY" warning in all three provider-settings
+  sections. NOT verified: the encrypted path inside the hosted
+  daemon sandbox itself (its privileged host process has no
+  `VESH_SETTINGS_KEY` in its environment — the encrypted path
+  was verified with the key supplied to the same privileged
+  bundle through the runtime's own CLI, which is the exact code
+  the daemon runs per call).
+- **M3 (Medium) — delete not transactional, export incomplete,
+  `deleteMyData` left auth rows behind: FIXED.**
+  `deleteAccount`'s database deletes now run as one atomic
+  `db.batch` (photo blobs first — they have no transactions, so
+  a blob failure leaves the account intact). Verified: wrong
+  password refused with the account intact; correct password
+  returned the exact per-table report (24 wardrobe items, 5
+  wear logs, 1 session ended, 0 photos) and the profile,
+  wardrobe, wear logs and sessions were all gone, with login
+  afterwards failing generically. `exportMyData` now contains
+  `wearLogs` (the 5 seeded rows), `itemChallenges`,
+  `tomorrowPlans` and `profile.styleNotes` — all asserted
+  present. `deleteMyData` now also clears the email-keyed rows:
+  verified with planted `login_attempts`, `password_resets` and
+  `resetreq:` counter rows — all gone after the delete, the
+  wardrobe emptied (24 items reported), the profile kept and
+  the account still able to log in. The demo account refusal
+  is unchanged (covered by the pre-existing guard + the C1-era
+  tests; demo `deleteAccount` was not re-run in this pass).
+- **Regressions re-verified in the same pass**: register →
+  unverified-login-generic → verify → session; H2 (live reset
+  code never re-minted, request counter stays 1); H3 (five
+  forged callbacks locked only their own state bucket, a fresh
+  state's callback still failed generically rather than locked,
+  no shared `google-callback` bucket, flow starts capped at
+  30/hour with the 31st refused); H7 (first keyed scan counted
+  1 against the day budget; at 20 the daily-limit note returned
+  with no call made; the cooldown branch verified with a
+  planted `visionlast` — note returned, no call, no budget
+  consumed. Note: in this environment a bogus-key Gemini call
+  takes ~25 s, longer than the 15 s cooldown, so back-to-back
+  real calls legitimately outlast the cooldown — the branch
+  itself is what was asserted); H8 (addItem refused at the
+  500-piece cap with fixture rows); H9 (changePassword happy
+  path — other session revoked, old password refused, new
+  works; signOutEverywhere ended all sessions; Google-only
+  account: typing its email did NOT delete it, the emailed
+  deletion code did); owner gating (above); grievance
+  placeholder honestly flagged; demo login; password login;
+  live weather answered (live or labelled demo); Google
+  unconfigured state. Privacy/Terms pages are unchanged client
+  pages (covered by the audit build's render).
+
+## Hacker + lawyer audit (2026-12-03) — medium tier, second half: M4, M5, M6, M8 FIXED
+
+The remaining four Medium findings were fixed the same day. No
+migration was needed: M4 keys off the `last_worn_at` every wear
+path already maintains, M5/M6/M8 are validation, one new action
+and copy. Verification ran against the daemon sandbox (a copy of
+the real data) through the published actions, on the demo
+account.
+
+- **M4 (Medium) — wear counts and the No-Buy "₹ saved" total
+  were farmable: FIXED.** `wearOutfit` and `logWear` now apply
+  same-day dedup per item (`wornAlreadyToday`, keyed on the UTC
+  date of `last_worn_at` — the same day definition
+  `logChallengeWear` already used): a piece already counted
+  today keeps its `wornCount` / `wearsSinceWash` exactly, and
+  the response says so (`wearOutfit` returns `counted`,
+  `alreadyWornToday` and an honest message; `logWear` still
+  records the wear-log row — the social context is real — but
+  its message states the counts didn't move). Because every
+  wear path maintains `last_worn_at`, the cap is one count per
+  piece per day across flows: a challenge wear also satisfies
+  the day for `wearOutfit`. `logChallengeWear` itself is
+  unchanged (its own same-day refusal was already correct).
+  `logResistedPurchase` now counts the same label
+  (case-insensitive) at most once per day per challenge; a
+  repeat returns the current totals with an "already logged
+  today" message and inserts nothing. Verified in the sandbox:
+  three wear calls against one piece moved it 24 → 25 exactly
+  (a mixed outfit counted only the fresh piece, 18 → 19);
+  `logWear` on the already-worn piece returned the dedup
+  message; a piece whose `last_worn_at` was a previous day
+  counted again (the day-boundary case — a literal next-day
+  re-test would need a clock change); the resisted cap held
+  (₹4,999 logged once, a differently-cased repeat refused with
+  the total unchanged, a different label counted, and
+  `exportMyData` showed exactly the 2 genuine rows); the
+  challenge flow's own dedup re-verified (day 1 logged, second
+  tap refused with its original message).
+- **M5 (Medium) — product links were unvalidated and rendered
+  verbatim into `href`: FIXED.** `addItem` and `updateItem`
+  share one schema field (`productUrlArg`): a trimmed string
+  that must parse as an `http:`/`https:` URL (empty/null =
+  no link); anything else is refused with "Product link must
+  be a web address starting with http:// or https://…".
+  `updateItem` also gained `brand` / `retailer` fields, and
+  the wardrobe edit dialog now exposes brand, retailer and
+  the product link. Client-side, `ItemCard` renders the link
+  only through `safeHttpUrl()` — a stored value that doesn't
+  parse as http(s) renders as no link. Verified in the
+  sandbox: `javascript:alert(1)`, a `data:text/html` URL and
+  `//evil.example/phish` were all refused at `addItem`, and
+  `javascript:` again at `updateItem`, each with the clear
+  message; a valid https link saved, an http link updated and
+  persisted (read back on the row), and null cleared it. NOT
+  driven end-to-end: a pre-existing legacy row with a non-URL
+  `productUrl` rendering in the wardrobe — no such row exists
+  in the data to drive it with (all stored links are http(s));
+  that path rests on the `safeHttpUrl` guard, which is the
+  same parse the server enforces, plus the edit dialog opening
+  a legacy value as an empty (clear-on-save) field.
+- **M6 (Medium) — no profile correction, no retention policy,
+  no breach process: FIXED.** (a) New `updateProfile` action +
+  Profile → "Your Profile — Name & Style Notes": the signed-in
+  user can correct their name and style notes (email stays the
+  read-only sign-in identity; the password keeps its H9 flow).
+  Verified: update persisted and read back via `getProfile`,
+  an empty name was refused, and another account's id with the
+  caller's session was refused ("This session doesn't match
+  the requested account"). (b) Retention is now a documented,
+  enforced policy: the H8 janitor already purged expired
+  sessions / OAuth states / code rows and stale throttle rows;
+  it now also sweeps stale `visionlast:` cooldown stamps
+  (2 days) and trims the config-audit log to its newest 500
+  entries, and the Privacy Policy's "How long we keep data"
+  section states every period (codes 10 minutes; sessions 30
+  days; attempt rows deleted once window + lock pass; scan
+  counters a day; in-account history caps 2,000 wear logs /
+  1,000 feedback / 200 purchase checks). The janitor's two new
+  deletes were NOT observed end-to-end — no action surface
+  exposes the code/counter tables, and the janitor runs lazily
+  (the same limit the H8 pass recorded); they are additive
+  deletes in the same `runJanitor` that the earlier tiers
+  verified. (c) The Privacy Policy gains "If something goes
+  wrong — security incidents": the Grievance Officer email is
+  the incident contact, and the procedure (contain → assess →
+  notify the Data Protection Board of India and every affected
+  user by email without undue delay, in plain language →
+  record and fix the root cause) is written out.
+- **M8 (Medium) — other people's data collected with no
+  notice: FIXED.** The lend form and the Repeat Radar audience
+  entry now carry a short notice (first name / nickname /
+  group label only, only what the person is comfortable with,
+  stays in your account, never contacted), and the Privacy
+  Policy gains a "Data about other people" section covering
+  borrower names, audiences and locations, the user's
+  responsibility for a fair basis, our processing limits, and
+  removal via the app or the Grievance Officer. The notices
+  are client copy (covered by the audit build's render); the
+  policy section ships in the same client bundle.
+- **Regressions re-verified in the same pass**: demo login;
+  live weather (Open-Meteo "live", Pune 26 °C + 8-day
+  forecast); Google unconfigured state (`configured:false`);
+  owner gating (`getVisionSettings` for the demo account:
+  `isOwner:false`, no secret material); M1 endpoint generic
+  (`requestUnlockCode` returned the same `{ok:true}` for a
+  non-locked email); M3 export completeness (profile with
+  styleNotes, wearLogs, itemChallenges, tomorrowPlans,
+  resistedPurchases all present); grievance contact endpoint
+  (placeholder honestly flagged). NOT re-run in this pass:
+  password login and the full M1/M2/H7/H9 suites — those code
+  paths are untouched by this edit (verified in their own
+  passes above); the one shared surface, `runJanitor`, only
+  gained deletes.

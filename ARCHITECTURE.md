@@ -557,6 +557,126 @@ per-feature data plan and the sandbox verification of this wave.
     price surfaces (landing brands section, Buy-or-Skip intro,
     Smart Shop intro) state that prices were checked in
     November 2026 and that the retailer's live price may differ.
+- Medium-tier fixes (2026-12-03, migration 0017 — hacker +
+  lawyer audit M1/M2/M3):
+  - **Lockout escape hatch (M1).** The per-email login and reset
+    lockouts (5 failures in 15 minutes → 15-minute lock) were a
+    hard refusal, so anyone who knew a victim's email could keep
+    re-locking it. Two new public actions reuse the existing code
+    machinery: `requestUnlockCode` emails a 6-digit code (its own
+    `unlock_codes` table — hashed, 10-minute, single-use, same
+    delivery channel) only when a real password account exists
+    AND the email is actually locked out, and `redeemUnlockCode`
+    clears BOTH lockout counters (`login_attempts` +
+    `reset_attempts`) for the email. It never signs anyone in and
+    never touches the password — the normal login must still
+    succeed afterwards. Minting is throttled exactly like reset
+    requests (5 per rolling hour, a live code is never
+    re-minted; counter `unlockreq:<email>`), wrong codes throttle
+    per email (`unlock:<email>`, 5 in 15 minutes), and both
+    actions keep the generic-response rules — the request always
+    answers the same success, so nothing reveals whether an
+    account exists or is locked. No CAPTCHA (none is available).
+    The login modal offers the hatch when the lockout error
+    shows, and from the reset view when reset attempts lock.
+  - **Secrets encryption at rest (M2).** The three provider
+    secrets (`gemini_api_key`, `google_oauth_client_secret`,
+    `resend_api_key`) are stored as AES-256-GCM ciphertext
+    (`enc:v1:<iv>:<ciphertext+tag>`) under a key derived from the
+    `VESH_SETTINGS_KEY` environment variable. Action code is
+    forbidden from reading the environment, so the cryptography
+    lives in the privileged host module
+    (`server/src/privileged.ts`, contracts in `SecretContracts`):
+    actions hand plaintext in and get ciphertext out via
+    `ctx.executePrivileged`, and the env key never enters the
+    action worker, the database or any response. All secret reads
+    and writes route through `getSecretSetting` /
+    `setSecretSetting`; reads decrypt transparently, pass legacy
+    plaintext through (existing keys keep working), and re-store
+    plaintext values encrypted on first read when a key is
+    available — installs migrate themselves. An undecryptable
+    value (wrong/rotated env key) reads as "not configured".
+    When no env key is set, storage stays plaintext (the old
+    behaviour) and the three settings GETs report
+    `secretsEncrypted: false`, which Profile renders as an honest
+    owner-facing warning in each provider-settings section.
+    Owner gating (C1) is unchanged.
+  - **Complete, transactional delete + full export (M3).**
+    `deleteAccount`'s ~25 database deletes now run as ONE
+    `db.batch` — a single transaction, so a mid-sequence failure
+    rolls everything back instead of stranding a half-deleted
+    account. (Photo blobs are deleted first: blob storage has no
+    transactions, so a blob failure leaves the account fully
+    intact, never the reverse.) The batch also sweeps the
+    per-email throttle/request-window rows keyed by the address.
+    The per-table report is counted before the batch and stays
+    exact. `exportMyData` now includes `wearLogs`,
+    `itemChallenges`, `tomorrowPlans` and the profile's
+    `styleNotes` (previously omitted). `deleteMyData` now also
+    clears the email-keyed rows for the account's address —
+    `login_attempts`, `reset_attempts`, `password_resets`,
+    `email_verifications`, `delete_codes`, `unlock_codes`, the
+    per-email `register_attempts` buckets and the reset/unlock
+    request-window counters — which previously only
+    `deleteAccount` cleared. The demo account is still refused.
+- Medium-tier fixes, second half (2026-12-03, no migration —
+  hacker + lawyer audit M4/M5/M6/M8):
+  - **Wear-count anti-farming (M4).** A piece counts at most
+    once per UTC day across every wear flow, keyed on the
+    `last_worn_at` the flows already maintain
+    (`wornAlreadyToday`). `wearOutfit` skips pieces already
+    counted today and reports `counted` / `alreadyWornToday` /
+    an honest message (a fully-deduped call writes no feedback
+    row); `logWear` still records its wear-log row (the social
+    context is real) but does not move the counts twice, and
+    its message says so. `logChallengeWear` is unchanged — its
+    challenge-row dedup was already correct, and because it
+    also maintains `last_worn_at`, a challenge wear satisfies
+    the piece's day for the other flows too.
+    `logResistedPurchase` counts the same label
+    (case-insensitive) at most once per day per challenge, so
+    the No-Buy "₹ saved" total can only grow by genuinely
+    distinct daily temptations.
+  - **Product-link validation (M5).** `addItem` and
+    `updateItem` share the `productUrlArg` schema: a trimmed
+    string that must parse as an `http:`/`https:` URL (empty /
+    null = no link), refused otherwise with a clear message —
+    `javascript:`, `data:`, protocol-relative and bare-text
+    values can no longer be stored. `updateItem` also accepts
+    `brand` / `retailer`, and the edit dialog exposes all
+    three. The client renders a stored link only through
+    `safeHttpUrl()` (`ItemCard`), so a legacy row written
+    before the check degrades to no-link instead of emitting
+    a dangerous href; the edit dialog opens such a value as an
+    empty field, so saving clears it.
+  - **Profile correction, retention, breach process (M6).**
+    New `updateProfile` action: the session's own name +
+    style notes (limits mirror registration's), rendered as
+    Profile → "Your Profile — Name & Style Notes"; email is
+    the read-only sign-in identity and the password keeps its
+    H9 flow. `getProfile` now also returns `styleNotes` for
+    the form. Retention is policy + mechanism: the janitor
+    (H8) already purged expired sessions / OAuth states / code
+    rows and stale throttle rows; it now also sweeps
+    `visionlast:` cooldown stamps older than two days and
+    trims `config_audit_log` to its newest 500 entries, and
+    the Privacy Policy's retention section states every period
+    the janitor and the H8 trims enforce. The Privacy Policy
+    also documents the breach procedure: the Grievance Officer
+    email is the incident contact; on a breach — contain
+    (revoke sessions/codes), assess, notify the Data
+    Protection Board of India and every affected user by email
+    without undue delay, record and fix the root cause.
+  - **Other people's data (M8).** Borrower names (Swap &
+    Lend), audiences and locations (Repeat Radar) are third
+    parties' personal data entered by the user. The lend form
+    and the Radar audience entry carry a minimal-data notice
+    (first name / nickname / group label only, only what the
+    person is comfortable with, stays in the account, never
+    contacted), and the Privacy Policy's "Data about other
+    people" section sets out the user's responsibility for a
+    fair basis, our processing limits, and removal via the app
+    or the Grievance Officer.
 
 ## Performance (§30)
 

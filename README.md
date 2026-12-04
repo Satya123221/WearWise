@@ -165,6 +165,10 @@ derived from the wardrobe rows, never stored as frozen counters.
   and the sandbox verification record, including the named limits
   (emailed-code delivery itself needs a real inbox / verified
   domain to observe).
+  Re-registering an unverified email only refreshes its verification
+  code — the stored password is never overwritten, so knowing an
+  unverified email can't set the account's password (audit H-NEW1,
+  2026-12-03).
 - **Next-tier auth & abuse fixes** (2026-12-03, hacker + lawyer
   audit H2/H3/H9 — migration 0016): password-reset **requests**
   are throttled (at most 5 codes minted per email per hour, and a
@@ -212,6 +216,85 @@ derived from the wardrobe rows, never stored as frozen counters.
   needs a real key saved by the owner; the budget, quota and
   janitor machinery is verified with a planted sandbox key and
   fixture rows).
+- **Medium-tier fixes: lockout escape hatch, secrets encryption,
+  complete transactional delete** (2026-12-03, hacker + lawyer
+  audit M1/M2/M3 — migration 0017): a locked-out account holder
+  can now **unlock by email** — the login screen offers a 6-digit
+  unlock code (its own `unlock_codes` table, same hashed /
+  10-minute / single-use rules as the other codes) that clears
+  both the sign-in and reset lockouts for that email; requests
+  are throttled like reset requests and every response stays
+  generic, so the hatch never reveals whether an account exists
+  or is locked, and no CAPTCHA was added (none is available).
+  The three provider secrets are now **encrypted at rest**
+  (AES-256-GCM) whenever the server has a `VESH_SETTINGS_KEY`
+  environment variable: the cryptography runs in a privileged
+  host module, so the env key never enters the action worker or
+  the database; keys saved earlier keep working (plaintext values
+  are read as-is and re-stored encrypted on first read). The key
+  itself must be a long random string of at least 32 bytes (e.g.
+  `openssl rand -hex 32`) — never a password or short phrase.
+  Saves fail closed: if the encryption service is unavailable
+  while a key is configured, the save is refused and nothing is
+  stored; a save only lands as plain text when the server
+  positively has no key configured, and then the response and
+  Profile say so plainly (`storedUnencrypted`). Each settings
+  screen reports whether that secret is actually ciphertext, not
+  merely whether a key is set. To rotate the key, set the new
+  value as `VESH_SETTINGS_KEY` and keep the old one as
+  `VESH_SETTINGS_KEY_PREVIOUS` until every secret has been
+  re-saved or re-read (reads re-encrypt under the new key), then
+  remove the old one. With no env key set, storage stays
+  plaintext — the pre-fix behaviour — and Profile shows the owner
+  an honest "secrets are stored unencrypted — set
+  VESH_SETTINGS_KEY" warning instead of pretending otherwise. **Account deletion is now one atomic
+  batch** — either every row goes or none does — the data
+  **export now includes** wear logs, item challenges, tomorrow
+  plans and the profile's style notes, and **Delete My Data**
+  also clears the email-keyed login/reset attempt and code rows
+  it used to leave behind. The per-table deletion report is
+  unchanged and exact, and the demo account is still refused.
+  Verified against the real built server (local worker harness on
+  a scratch DB copy) — see **AUDIT.md** / **DATA-PLAN.md** for
+  the record and the named limits (in the hosted sandbox no
+  `VESH_SETTINGS_KEY` is set, so the encrypted path was verified
+  with the key supplied to the privileged host process directly;
+  emailed unlock-code delivery itself is recorded, not observed,
+  like the other code emails).
+- **Medium-tier fixes, second half: wear-count anti-farming,
+  product-link validation, profile correction + retention +
+  breach process, other people's data** (2026-12-03, hacker +
+  lawyer audit M4/M5/M6/M8 — no migration): a piece's wear now
+  counts **at most once a day** across the wardrobe, Repeat
+  Radar and the 7 Ways challenge, so farmed taps can't inflate
+  cost-per-wear, the Rewear Impact Score or Wash & Care — a
+  repeat log the same day gets an honest "already counted
+  today" answer — and the No-Buy Challenge counts the same
+  resisted item at most once a day, so the "₹ saved" total
+  stays real. **Product links are validated**: `addItem` /
+  `updateItem` accept only `http(s)` URLs (anything else —
+  `javascript:`, `data:`, protocol-relative — is refused with
+  a clear message), the wardrobe edit dialog gained brand /
+  retailer / product-link fields, and a stored link renders
+  only if it parses as a web address, so older rows degrade to
+  no-link instead of a dangerous href. **Profile correction**
+  is in: name and style notes are editable in Profile (email
+  stays the read-only sign-in identity). **Retention** is now
+  a stated, enforced policy — the janitor also sweeps stale
+  scan-cooldown stamps and trims the config-audit log, and the
+  Privacy Policy lists every retention period — and the
+  Privacy Policy documents the **breach-notification
+  procedure** (Grievance Officer as incident contact; notify
+  the Data Protection Board of India and affected users by
+  email). **Other people's data** gets its notice: the lend
+  form and Repeat Radar audience entry ask for first names /
+  nicknames only, and the Privacy Policy has a matching
+  section. Verified in the daemon sandbox through the
+  published actions — see **AUDIT.md** / **DATA-PLAN.md** for
+  the record and the named limits (the janitor's two new
+  sweeps and a legacy non-URL row's rendering weren't
+  observable end-to-end; both rest on the same code paths the
+  verified tiers use).
 
 ---
 
@@ -225,6 +308,14 @@ Time Machine, No-Buy Challenge and Rewear Impact Score — the
 scan and finished auth, and the 2026-12-02 Google sign-in, and the 2026-12-03
 Resend email sender for standalone password reset), in one
 `wearwise/` folder. To put it on GitHub:
+Since the Resend sender it also includes the 2026-12-03 top-3 audit fixes
+(owner-locked secrets, Privacy Policy + Terms, email verification), the
+next-tier auth & abuse fixes (migration 0016), the medium-tier audit fixes
+(migration 0017: emailed unlock code, AES-256-GCM secrets encryption,
+transactional delete + complete export, wear-count dedup, product-link
+validation, profile edit + retention + breach process, third-party-data
+notices), and the H-NEW1 register-hole fix + fail-closed secrets
+encryption.
 
 1. Unzip it, then go to <https://github.com/new> and create an empty
    repository named `WearWise` — do **not** tick "Add a README file"
@@ -306,6 +397,10 @@ bun run build       # builds server actions and the client bundle
   for existing rows, 0013 adds password-reset, reset-attempt and
   app-settings tables, 0014 adds the Google `google_sub` link and
   the `google_oauth_states` table).
+- Migrations 0015–0017 add the owner-lock / email-verification /
+  config-audit-log tables (0015), the delete-codes table (0016) and the
+  unlock-codes table (0017); `server/src/privileged.ts` holds the
+  AES-256-GCM secrets cryptography (see `.env.example`).
 - No environment variables are needed (see `.env.example`); the three
   optional keys — a Google Gemini API key for the real vision scan
   (Profile → AI Scan Settings), the Google OAuth client ID +
@@ -313,6 +408,12 @@ bun run build       # builds server actions and the client bundle
   Settings), and the Resend API key + From address for standalone
   password-reset email (Profile → Email Settings) — are saved in
   the app, never as env vars.
+- `VESH_SETTINGS_KEY` — optional but recommended: when set on the server
+  (a long random string of at least 32 bytes, e.g. `openssl rand -hex 32`),
+  the three provider secrets above are stored as AES-256-GCM ciphertext
+  instead of plain text; without it they stay plain text and Profile says
+  so honestly. Rotate with `VESH_SETTINGS_KEY_PREVIOUS` (see
+  `.env.example`).
 
 Note: the client talks to the server actions through
 `@hatch/space-sdk`, Muse's hosting SDK. Running WearWise fully
