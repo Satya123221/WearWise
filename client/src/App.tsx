@@ -37,6 +37,20 @@ const STYLES = ["Minimal", "Streetwear", "Smart Casual", "Classic", "Sporty", "T
 const SLOT_LABEL: Record<string, string> = { top: "Top", bottom: "Bottom", shoes: "Shoes", outerwear: "Layer", accessory: "Accessory", ethnic: "Ethnic" };
 const inr = (n: number) => "₹" + Math.round(n).toLocaleString("en-IN");
 
+/* Product links (audit M5): a stored productUrl is rendered into an
+   anchor href only when it parses as a plain http(s) web address.
+   The server refuses anything else on save now, but rows written
+   before that check (or seeded by hand) degrade to "no link"
+   instead of ever emitting a javascript:/data:/protocol-relative
+   href. */
+function safeHttpUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:" ? value : null;
+  } catch { return null; }
+}
+
 /* Indian pricing: selling price, MRP (when a real one is listed), and the
    discount % between them. Discount is computed, never stored or invented —
    when mrp is null or not above the price, only the selling price shows. */
@@ -422,6 +436,7 @@ function ItemCard({ item, onWear, onToggleFav, onEdit, onDelete, onFindOutfits, 
   busy?: boolean;
 }) {
   const [show, setShow] = useState(false);
+  const productLink = safeHttpUrl(item.productUrl);
   return (
     <article className="card-lift group relative overflow-hidden rounded-2xl border" style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       onMouseEnter={() => setShow(true)} onMouseLeave={() => setShow(false)}>
@@ -443,7 +458,7 @@ function ItemCard({ item, onWear, onToggleFav, onEdit, onDelete, onFindOutfits, 
             <h3 className="font-semibold leading-tight" style={{ color: "var(--text)" }}>{item.name}</h3>
             <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>{item.color} · {item.style}</p>
             <p className="mt-1"><PriceBlock price={item.price} mrp={item.mrp} /></p>
-            {item.productUrl ? <a href={item.productUrl} target="_blank" rel="noreferrer" className="mt-1 inline-block text-[11px] font-bold underline underline-offset-2" style={{ color: "var(--accent)" }}>View on {item.retailer || "retailer"} ↗</a> : null}
+            {productLink ? <a href={productLink} target="_blank" rel="noreferrer" className="mt-1 inline-block text-[11px] font-bold underline underline-offset-2" style={{ color: "var(--accent)" }}>View on {item.retailer || "retailer"} ↗</a> : null}
           </div>
           <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full border" style={{ background: item.colorHex, borderColor: "var(--border)" }} aria-label={`Colour ${item.color}`} />
         </div>
@@ -603,7 +618,7 @@ function GoogleLogo() {
   );
 }
 
-function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, registerStage, onVerify, verifyBusy, verifyError, onResendCode, resendBusy, onShowLegal, onGoogle, googleConfigured, googleBusy }: {
+function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, registerStage, onVerify, verifyBusy, verifyError, onResendCode, resendBusy, onUnlockRequest, onUnlockRedeem, unlockBusy, unlockError, unlockStage, onShowLegal, onGoogle, googleConfigured, googleBusy }: {
   open: boolean; onClose: () => void;
   onLogin: (a: AuthSubmit) => void; onRegister: (a: AuthSubmit) => void; onDemo: () => void; busy: boolean; error: string | null;
   onForgot: (email: string) => void; onReset: (a: ResetSubmit) => void;
@@ -611,17 +626,20 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
   registerStage: "none" | "sent"; onVerify: (a: { email: string; code: string }) => void;
   verifyBusy: boolean; verifyError: string | null;
   onResendCode: (email: string) => void; resendBusy: boolean;
+  onUnlockRequest: (email: string) => void; onUnlockRedeem: (a: { email: string; code: string }) => void;
+  unlockBusy: boolean; unlockError: string | null; unlockStage: "none" | "sent" | "done";
   onShowLegal: (page: "privacy" | "terms") => void;
   onGoogle: () => void; googleConfigured: boolean | null; googleBusy: boolean;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
-  const [view, setView] = useState<"auth" | "forgot" | "reset" | "verify">("auth");
+  const [view, setView] = useState<"auth" | "forgot" | "reset" | "verify" | "unlock">("auth");
   const [name, setName] = useState("Satyajeet");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [verifyCode, setVerifyCode] = useState("");
+  const [unlockCode, setUnlockCode] = useState("");
   const [consent, setConsent] = useState(false);
   const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -637,6 +655,12 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
   useEffect(() => {
     if (registerStage === "sent") setView("verify");
   }, [registerStage]);
+  /* Lockout escape hatch (audit M1): a sent unlock code advances
+     the modal to the code form inside the unlock view; a redeemed
+     code returns it to Log In with the success notice. */
+  useEffect(() => {
+    if (unlockStage === "done") { setView("auth"); setMode("login"); setUnlockCode(""); }
+  }, [unlockStage]);
   if (!open) return null;
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -670,6 +694,18 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
     if (newPassword.length < 8) { setFormError("Choose a new password of at least 8 characters."); return; }
     setFormError(null);
     onReset({ email: email.trim(), code: code.trim(), newPassword });
+  };
+  const submitUnlockRequest = (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) { setFormError("Enter your account email first."); return; }
+    setFormError(null);
+    onUnlockRequest(email.trim());
+  };
+  const submitUnlockRedeem = (e: FormEvent) => {
+    e.preventDefault();
+    if (!unlockCode.trim()) { setFormError("Enter the 6-digit code from your email."); return; }
+    setFormError(null);
+    onUnlockRedeem({ email: email.trim(), code: unlockCode.trim() });
   };
   const tabCls = "btn-lift flex-1 rounded-full py-2 text-sm font-bold";
   const tabStyle = (active: boolean) => active
@@ -709,6 +745,46 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
                 {resendBusy ? "Sending…" : "Email me a new code"}
               </button>
             </form>
+            <button type="button" onClick={() => { setFormError(null); setView("auth"); }} className="btn-lift mt-4 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>← Back to log in</button>
+          </>
+        ) : view === "unlock" ? (
+          <>
+            <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Locked out?</p>
+            <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>{unlockStage === "sent" ? "Check your email." : "Unlock by email."}</h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+              {unlockStage === "sent"
+                ? `If that account is locked, a 6-digit unlock code is on its way to ${email.trim() || "that email"} now. Enter it below to clear the lock, then log in with your password as usual — the code expires in 10 minutes and works once.`
+                : "Too many failed attempts lock an email for 15 minutes — and anyone who knows your address can trigger that. If it's your account, we can email you a 6-digit unlock code that clears the lock right away. Your password doesn't change."}
+            </p>
+            {unlockStage === "sent" ? (
+              <form className="mt-5 grid gap-4" onSubmit={submitUnlockRedeem}>
+                <div>
+                  <label htmlFor="unlock-code" className={labelCls} style={{ color: "var(--dim)" }}>6-digit code</label>
+                  <input id="unlock-code" {...FIELDS.redeemUnlockCode.code} inputMode="numeric" autoComplete="one-time-code" value={unlockCode} onChange={(e) => setUnlockCode(e.target.value)} placeholder="123456"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                {(unlockError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{unlockError ?? formError}</p> : null}
+                <button type="submit" disabled={unlockBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                  {unlockBusy ? "Unlocking…" : "Clear the lock"}
+                </button>
+                <button type="button" disabled={unlockBusy} onClick={() => { if (!email.trim()) { setFormError("Enter your account email first."); return; } setFormError(null); onUnlockRequest(email.trim()); }}
+                  className="btn-lift rounded-full border py-3 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
+                  Email me a new code
+                </button>
+              </form>
+            ) : (
+              <form className="mt-5 grid gap-4" onSubmit={submitUnlockRequest}>
+                <div>
+                  <label htmlFor="unlock-email" className={labelCls} style={{ color: "var(--dim)" }}>Email</label>
+                  <input id="unlock-email" {...FIELDS.requestUnlockCode.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                {(unlockError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{unlockError ?? formError}</p> : null}
+                <button type="submit" disabled={unlockBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                  {unlockBusy ? "Sending…" : "Email me an unlock code"}
+                </button>
+              </form>
+            )}
             <button type="button" onClick={() => { setFormError(null); setView("auth"); }} className="btn-lift mt-4 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>← Back to log in</button>
           </>
         ) : view === "forgot" || view === "reset" ? (
@@ -755,6 +831,11 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
                 </button>
               </form>
             )}
+            {(resetError ?? "").includes("Too many reset attempts") ? (
+              <button type="button" onClick={() => { setFormError(null); setView("unlock"); }} className="btn-lift mt-3 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                Reset is locked too — email me an unlock code instead
+              </button>
+            ) : null}
             <button type="button" onClick={() => { setFormError(null); setView("auth"); }} className="btn-lift mt-4 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>← Back to log in</button>
           </>
         ) : (
@@ -769,6 +850,11 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
             {resetStage === "done" ? (
               <p className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--sage)", color: "var(--sage)", background: "var(--surface-2)" }} role="status">
                 Password updated — log in with your new password.
+              </p>
+            ) : null}
+            {unlockStage === "done" ? (
+              <p className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--sage)", color: "var(--sage)", background: "var(--surface-2)" }} role="status">
+                Lock cleared — log in with your password.
               </p>
             ) : null}
             <div className="mt-5 flex gap-1 rounded-full border p-1" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }} role="tablist" aria-label="Log in or create account">
@@ -818,6 +904,12 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
                 </div>
               ) : null}
               {(error ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{error ?? formError}</p> : null}
+              {mode === "login" && (error ?? "").includes("Too many sign-in attempts") ? (
+                <button type="button" disabled={busy} onClick={() => { setFormError(null); setView("unlock"); }}
+                  className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                  This is my account — email me an unlock code
+                </button>
+              ) : null}
               <button type="submit" disabled={busy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
                 {busy ? "Signing you in…" : mode === "register" ? "Create Account" : "Log In"}
               </button>
@@ -879,7 +971,7 @@ function authErrorMessage(e: unknown): string {
     "That From address doesn't parse", "Paste the Resend API key",
     "agree to the Terms of Service and Privacy Policy", "18 or older",
     "Only the app owner can change these settings", "settings not changed",
-    "Too many sign-up attempts", "Too many verification attempts",
+    "Too many sign-up attempts", "Too many verification attempts", "Too many unlock attempts",
     "Google isn't linked to this account", "only sign-in method",
     "isn't one of this app's own addresses",
   ];
@@ -1463,9 +1555,10 @@ function Dashboard({ userId, name, go, toast }: { userId: number; name: string; 
   });
   const wear = useMutation({
     mutationFn: (ids: number[]) => wardrobeService.markWorn(userId, ids),
-    onSuccess: (_d, ids) => {
+    onSuccess: (d, ids) => {
+      if (d && d.counted === 0) { qc.invalidateQueries(); toast(d.message); return; }
       shared?.dispatch(storeActions.markOutfitWorn(null, ids));
-      qc.invalidateQueries(); toast("Marked as worn — Vesh is learning ✦");
+      qc.invalidateQueries(); toast(d && d.alreadyWornToday.length > 0 ? d.message : "Marked as worn — Vesh is learning ✦");
     },
   });
   const upgrade = useMutation({
@@ -1728,6 +1821,9 @@ function Wardrobe({ userId, go, toast }: { userId: number; go: (v: View) => void
   const [favOnly, setFavOnly] = useState(false);
   const [editing, setEditing] = useState<Item | null>(null);
   const [editName, setEditName] = useState("");
+  const [editBrand, setEditBrand] = useState("");
+  const [editRetailer, setEditRetailer] = useState("");
+  const [editProductUrl, setEditProductUrl] = useState("");
   const [editPrice, setEditPrice] = useState("");
   const [editMrp, setEditMrp] = useState("");
   const [editCategory, setEditCategory] = useState("Shirt");
@@ -1769,7 +1865,10 @@ function Wardrobe({ userId, go, toast }: { userId: number; go: (v: View) => void
 
   const wear = useMutation({
     mutationFn: (i: Item) => wardrobeService.markWorn(userId, [i.id]),
-    onSuccess: (_d, i) => { shared?.dispatch(storeActions.markItemWorn(i.id)); qc.invalidateQueries(); toast("Marked as worn today ✦"); },
+    onSuccess: (d, i) => {
+      if (d && d.counted === 0) { qc.invalidateQueries(); toast(d.message); return; }
+      shared?.dispatch(storeActions.markItemWorn(i.id)); qc.invalidateQueries(); toast("Marked as worn today ✦");
+    },
   });
   const fav = useMutation({ mutationFn: (i: Item) => api.updateItem({ userId, itemId: i.id, favorite: !i.favorite }), onSuccess: () => qc.invalidateQueries({ queryKey: ["items", userId] }) });
   const del = useMutation({
@@ -1783,6 +1882,8 @@ function Wardrobe({ userId, go, toast }: { userId: number; go: (v: View) => void
   const upd = useMutation({
     mutationFn: () => api.updateItem({
       userId, itemId: editing!.id, name: editName.trim() || editing!.name, price: Number(editPrice) || 0,
+      brand: editBrand.trim(), retailer: editRetailer.trim(),
+      productUrl: editProductUrl.trim() === "" ? null : editProductUrl.trim(),
       mrp: editMrp.trim() === "" ? null : Number(editMrp) || null,
       category: editCategory, slot: slotForCategory(editCategory, editing!.slot),
       color: editColor, colorHex: colorHexFor(editColor, editing!.colorHex),
@@ -1798,6 +1899,11 @@ function Wardrobe({ userId, go, toast }: { userId: number; go: (v: View) => void
   const openEdit = (i: Item) => {
     setEditing(i);
     setEditName(i.name); setEditPrice(String(i.price)); setEditMrp(i.mrp ? String(i.mrp) : "");
+    setEditBrand(i.brand ?? ""); setEditRetailer(i.retailer ?? "");
+    /* A legacy stored link that isn't a web address opens as an
+       empty field — saving then clears it rather than re-submitting
+       a value the server now refuses (audit M5). */
+    setEditProductUrl(safeHttpUrl(i.productUrl) ?? "");
     setEditCategory(i.category); setEditColor(i.color); setEditPattern(i.pattern);
     setEditMaterial(i.material); setEditStyle(i.style); setEditSeason(i.season);
     setEditFit(i.fit); setEditOccasions(i.occasions);
@@ -1925,6 +2031,19 @@ function Wardrobe({ userId, go, toast }: { userId: number; go: (v: View) => void
             </div>
             <label htmlFor="edit-name" className="mt-4 mb-1.5 block text-xs font-bold uppercase tracking-wide" style={{ color: "var(--dim)" }}>Name</label>
             <input id="edit-name" {...FIELDS.updateItem.name} value={editName} onChange={(e) => setEditName(e.target.value)} className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="edit-brand" className="mb-1.5 block text-xs font-bold uppercase tracking-wide" style={{ color: "var(--dim)" }}>Brand</label>
+                <input id="edit-brand" {...FIELDS.updateItem.brand} value={editBrand} onChange={(e) => setEditBrand(e.target.value)} className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+              </div>
+              <div>
+                <label htmlFor="edit-retailer" className="mb-1.5 block text-xs font-bold uppercase tracking-wide" style={{ color: "var(--dim)" }}>Bought from</label>
+                <input id="edit-retailer" {...FIELDS.updateItem.retailer} value={editRetailer} onChange={(e) => setEditRetailer(e.target.value)} className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+              </div>
+            </div>
+            <label htmlFor="edit-product-url" className="mt-4 mb-1.5 block text-xs font-bold uppercase tracking-wide" style={{ color: "var(--dim)" }}>Product link — optional</label>
+            <input id="edit-product-url" {...FIELDS.updateItem.productUrl} value={editProductUrl} onChange={(e) => setEditProductUrl(e.target.value)} placeholder="https://www.myntra.com/…" inputMode="url" className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+            <p className="mt-1.5 text-xs" style={{ color: "var(--faint)" }}>Must start with http:// or https:// — it's shown as the "View on retailer" link on the piece. Leave empty for no link.</p>
             <div className="mt-4 grid grid-cols-2 gap-3">
               <GarmentSelect id="edit-category" label="Category" value={editCategory} onChange={setEditCategory} options={CATEGORY_OPTIONS} />
               <GarmentSelect id="edit-color" label="Colour" value={editColor} onChange={setEditColor} options={COLOR_OPTIONS.map((c) => c.name)} />
@@ -2600,11 +2719,12 @@ function Stylist({ userId, toast }: { userId: number; toast: (m: string) => void
   });
   const wear = useMutation({
     mutationFn: (o: Outfit) => wardrobeService.markWorn(userId, o.items.map((i) => i.id)),
-    onSuccess: (_d, o) => {
+    onSuccess: (d, o) => {
+      if (d && d.counted === 0) { qc.invalidateQueries(); toast(d.message); return; }
       /* MARK_OUTFIT_WORN: the store bumps every piece's wear count in
          the same transition the server persists (§16/§18 loop). */
       shared?.dispatch(storeActions.markOutfitWorn(null, o.items.map((i) => i.id)));
-      qc.invalidateQueries(); toast("Marked as worn — nice choice ✦");
+      qc.invalidateQueries(); toast(d && d.alreadyWornToday.length > 0 ? d.message : "Marked as worn — nice choice ✦");
     },
   });
   const outfit = gen.data?.outfit ?? ask.data?.outfit;
@@ -3983,6 +4103,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
                   className="w-full rounded-xl border px-3.5 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
               </div>
             </div>
+            <p className="mt-2 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>Naming who saw it? A group label ("College friends") or a first name or nickname is plenty — only note what the people involved would be comfortable with. It stays in your account and is never shared with them. See "Data about other people" in the Privacy Policy.</p>
             <div className="mt-4 flex flex-wrap gap-2">
               <button type="button" disabled={pickedIds.length === 0 || !audience.trim()} onClick={() => { setLogMsg(null); setCheckReq({ itemIds: pickedIds, audience: audience.trim() }); }}
                 className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Check Repeat Risk</button>
@@ -4300,6 +4421,7 @@ function UniqueEdge({ userId, go, toast }: { userId: number; go: (v: View) => vo
             <input id="lend-note" {...FIELDS.lendItem.note} value={lendNote} onChange={(e) => setLendNote(e.target.value)} placeholder="For the fest on Friday, for a cousin's wedding…"
               className="w-full rounded-xl border px-3.5 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
           </div>
+          <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>A note on other people's names: use only a first name or nickname your friend is comfortable with — that's all the circle needs to track who has what. The name stays in your account; Vesh never contacts them. See "Data about other people" in the Privacy Policy.</p>
           <button type="button" disabled={lend.isPending} onClick={submitLend} className="btn-lift mt-4 rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{lend.isPending ? "Lending…" : "Lend It 🤝"}</button>
           {lendError ? <p className="anim-pop mt-3 text-sm font-semibold" style={{ color: "var(--danger)" }} role="alert">{lendError}</p> : null}
           {lendMsg ? <p className="anim-pop mt-3 text-sm font-semibold" style={{ color: "var(--sage)" }} role="status">✦ {lendMsg}</p> : null}
@@ -5078,6 +5200,42 @@ function OwnerManagedNote({ configured, onText, offText }: { configured: boolean
   );
 }
 
+/* Secrets-at-rest note (audit M2): shown to the owner in each
+   provider-settings section. When the server has no
+   VESH_SETTINGS_KEY, stored secrets are plaintext in the database
+   and the note says so plainly — the app never pretends they're
+   encrypted when they aren't. The key must be a long random
+   string of at least 32 bytes (e.g. `openssl rand -hex 32`); to
+   rotate it, set the new key as VESH_SETTINGS_KEY and keep the
+   old one as VESH_SETTINGS_KEY_PREVIOUS until every secret has
+   been re-saved or re-read, then remove the old one. */
+function SecretsEncryptionNote({ encrypted }: { encrypted: boolean }) {
+  if (encrypted) {
+    return (
+      <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--sage)" }}>
+        ● Saved secrets are encrypted at rest on this server — the database holds ciphertext, not the keys themselves. To rotate the encryption key, set the new key as VESH_SETTINGS_KEY and keep the old one as VESH_SETTINGS_KEY_PREVIOUS until every secret has been re-saved or re-read, then remove the old one.
+      </p>
+    );
+  }
+  return (
+    <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" role="note" style={{ borderColor: "var(--danger)", color: "var(--danger)", background: "var(--surface-2)" }}>
+      Heads up: saved secrets are <strong>not encrypted at rest</strong> on this server — they're stored in the database as plain text, so anyone who gets the database file can read them. Set the <strong>VESH_SETTINGS_KEY</strong> environment variable on the server to encrypt them; it must be a long random string of at least 32 bytes (e.g. <code>openssl rand -hex 32</code>). Keys already saved keep working and are encrypted automatically once it's set.
+    </p>
+  );
+}
+
+/* Warning shown right after a save that landed in plaintext
+   mode (audit M2 follow-up): the server told the client the
+   secret was stored unencrypted, so the owner sees it at save
+   time, not just in the standing note above. */
+function SavedUnencryptedWarning() {
+  return (
+    <p className="mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed" role="note" style={{ borderColor: "var(--danger)", color: "var(--danger)", background: "var(--surface-2)" }}>
+      That secret was saved, but it is <strong>stored unencrypted</strong> on this server — no encryption key is set. Set a long random <strong>VESH_SETTINGS_KEY</strong> (at least 32 bytes) on the server and re-save it to encrypt it.
+    </p>
+  );
+}
+
 /* AI Scan settings: the Gemini API key for real vision detection.
    The key is written to the server only — this component can save or
    remove it and see whether one is configured, but the key itself is
@@ -5089,9 +5247,10 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
   const [keyInput, setKeyInput] = useState("");
   const [keyError, setKeyError] = useState<string | null>(null);
   const [confirmPw, setConfirmPw] = useState("");
+  const [savedUnencrypted, setSavedUnencrypted] = useState(false);
   const save = useMutation({
     mutationFn: async () => await aiService.saveVisionKey(userId, keyInput.trim(), confirmPw),
-    onSuccess: () => { setKeyInput(""); setConfirmPw(""); setKeyError(null); qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast("Gemini key saved — real AI scan is on ✦"); },
+    onSuccess: (data) => { setKeyInput(""); setConfirmPw(""); setKeyError(null); setSavedUnencrypted(data.storedUnencrypted); qc.invalidateQueries({ queryKey: ["vision-settings", userId] }); toast(data.storedUnencrypted ? "Gemini key saved — but it's stored unencrypted on this server (no encryption key set)" : "Gemini key saved — real AI scan is on ✦"); },
     onError: (e) => setKeyError(authErrorMessage(e)),
   });
   const remove = useMutation({
@@ -5134,6 +5293,8 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
           <OwnerConfirmPassword id="gemini-confirm-password" value={confirmPw} onChange={setConfirmPw} />
         </>
       )}
+      {settings.data ? <SecretsEncryptionNote encrypted={settings.data.secretsEncrypted} /> : null}
+      {savedUnencrypted ? <SavedUnencryptedWarning /> : null}
       {keyError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{keyError}</p> : null}
     </div>
   );
@@ -5153,6 +5314,7 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmPw, setConfirmPw] = useState("");
   const [hydrated, setHydrated] = useState(false);
+  const [savedUnencrypted, setSavedUnencrypted] = useState(false);
   /* Prefill the two visible values once the saved settings arrive;
      the secret input always starts empty (it is never read back). */
   useEffect(() => {
@@ -5169,7 +5331,7 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
       password: confirmPw,
       ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
     }),
-    onSuccess: () => { setClientSecret(""); setConfirmPw(""); setFormError(null); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast("Google sign-in settings saved — “Continue with Google” is live ✦"); },
+    onSuccess: (data) => { setClientSecret(""); setConfirmPw(""); setFormError(null); setSavedUnencrypted(data.storedUnencrypted); qc.invalidateQueries({ queryKey: ["google-settings", userId] }); qc.invalidateQueries({ queryKey: ["google-auth-status"] }); toast(data.storedUnencrypted ? "Google sign-in settings saved — but the client secret is stored unencrypted on this server (no encryption key set)" : "Google sign-in settings saved — “Continue with Google” is live ✦"); },
     onError: (e) => setFormError(authErrorMessage(e)),
   });
   const remove = useMutation({
@@ -5222,6 +5384,8 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
             </div>
           </div>
           {formError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{formError}</p> : null}
+          {settings.data ? <SecretsEncryptionNote encrypted={settings.data.secretsEncrypted} /> : null}
+          {savedUnencrypted ? <SavedUnencryptedWarning /> : null}
           <OwnerConfirmPassword id="google-confirm-password" value={confirmPw} onChange={setConfirmPw} />
           <div className="mt-3 flex flex-wrap gap-2">
             <button type="button" disabled={save.isPending} onClick={() => {
@@ -5260,6 +5424,7 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmPw, setConfirmPw] = useState("");
   const [hydrated, setHydrated] = useState(false);
+  const [savedUnencrypted, setSavedUnencrypted] = useState(false);
   /* Prefill the From address once the saved settings arrive; the
      key input always starts empty (it is never read back). */
   useEffect(() => {
@@ -5274,7 +5439,7 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
       password: confirmPw,
       ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
     }),
-    onSuccess: () => { setApiKey(""); setConfirmPw(""); setFormError(null); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast("Email settings saved — standalone password-reset email is on ✦"); },
+    onSuccess: (data) => { setApiKey(""); setConfirmPw(""); setFormError(null); setSavedUnencrypted(data.storedUnencrypted); qc.invalidateQueries({ queryKey: ["email-settings", userId] }); toast(data.storedUnencrypted ? "Email settings saved — but the Resend key is stored unencrypted on this server (no encryption key set)" : "Email settings saved — standalone password-reset email is on ✦"); },
     onError: (e) => setFormError(authErrorMessage(e)),
   });
   const remove = useMutation({
@@ -5320,6 +5485,8 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
             </div>
           </div>
           {formError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{formError}</p> : null}
+          {settings.data ? <SecretsEncryptionNote encrypted={settings.data.secretsEncrypted} /> : null}
+          {savedUnencrypted ? <SavedUnencryptedWarning /> : null}
           <OwnerConfirmPassword id="email-confirm-password" value={confirmPw} onChange={setConfirmPw} />
           <div className="mt-3 flex flex-wrap gap-2">
             <button type="button" disabled={save.isPending} onClick={() => {
@@ -5338,6 +5505,71 @@ function EmailSettings({ userId, toast }: { userId: number; toast: (m: string) =
             ) : null}
           </div>
         </>
+      )}
+    </div>
+  );
+}
+
+/* Profile correction (audit M6): the DPDP right to correct your own
+   data, in-app — display name and style notes, saved to the account
+   by updateProfile. Email is the account identity and sign-in
+   handle, so it is shown read-only; the password has its own flow
+   below (audit H9). */
+function ProfileDetails({ userId, email, onSaved, toast }: { userId: number; email: string; onSaved: (name: string) => void; toast: (m: string) => void }) {
+  const qc = useQueryClient();
+  const profileQ = useQuery({ queryKey: ["profile-details", userId], queryFn: () => api.getProfile({ userId }) });
+  const [name, setName] = useState("");
+  const [notes, setNotes] = useState("");
+  const [synced, setSynced] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!synced && profileQ.data?.profile) {
+      setName(profileQ.data.profile.name);
+      setNotes(profileQ.data.styleNotes);
+      setSynced(true);
+    }
+  }, [profileQ.data, synced]);
+  const save = useMutation({
+    mutationFn: async () => await api.updateProfile({ userId, name: name.trim(), styleNotes: notes.trim() }),
+    onSuccess: (d) => {
+      setError(null);
+      setName(d.profile.name);
+      setNotes(d.styleNotes);
+      qc.invalidateQueries({ queryKey: ["profile-details", userId] });
+      onSaved(d.profile.name);
+      toast("Profile updated ✦");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Couldn't save your profile — try again."),
+  });
+  const submit = () => {
+    if (!name.trim()) { setError("Your name can't be empty."); return; }
+    setError(null);
+    save.mutate();
+  };
+  return (
+    <div className="mt-4">
+      <p className="text-sm leading-relaxed" style={{ color: "var(--dim)" }}>Wrong name, or style notes that no longer sound like you? Correct them here — the change is saved to your account straight away. Your email is your sign-in identity and can't be changed here; contact the Grievance Officer (Privacy Policy) if it ever needs to change.</p>
+      {profileQ.isPending && !synced ? <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>Loading your details…</p> : (
+        <div className="mt-3 grid gap-3">
+          <div>
+            <label htmlFor="profile-name" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Your name</label>
+            <input id="profile-name" {...FIELDS.updateProfile.name} value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" placeholder="Your name"
+              className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+          </div>
+          <div>
+            <label htmlFor="profile-email" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Email (sign-in identity)</label>
+            <input id="profile-email" value={email} readOnly aria-readonly="true" className="w-full rounded-xl border px-4 py-2.5 text-sm opacity-70" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+          </div>
+          <div>
+            <label htmlFor="profile-style-notes" className="mb-1.5 block text-xs font-bold tracking-wide uppercase" style={{ color: "var(--dim)" }}>Style notes</label>
+            <textarea id="profile-style-notes" {...FIELDS.updateProfile.styleNotes} value={notes} onChange={(e) => setNotes(e.target.value)} rows={3} placeholder="Anything Vesh should keep in mind — fits you love, colours you avoid, occasions you dress for…"
+              className="w-full rounded-xl border px-4 py-2.5 text-sm" style={{ background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" }} />
+          </div>
+          {error ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{error}</p> : null}
+          <div>
+            <button type="button" disabled={save.isPending || !synced} onClick={submit} className="btn-lift rounded-full px-5 py-2.5 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>{save.isPending ? "Saving…" : "Save profile"}</button>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -5631,7 +5863,7 @@ function OwnerAdmin({ userId, toast }: { userId: number; toast: (m: string) => v
   );
 }
 
-function Profile({ userId, name, email, authProvider, googleLinked, onGoogleUnlinked, onLogout, toast }: { userId: number; name: string; email: string; authProvider?: string; googleLinked: boolean; onGoogleUnlinked: () => void; onLogout: () => void; toast: (m: string) => void }) {
+function Profile({ userId, name, email, authProvider, googleLinked, onGoogleUnlinked, onProfileSaved, onLogout, toast }: { userId: number; name: string; email: string; authProvider?: string; googleLinked: boolean; onGoogleUnlinked: () => void; onProfileSaved: (name: string) => void; onLogout: () => void; toast: (m: string) => void }) {
   const [dnaRound, setDnaRound] = useState(0);
   const dna = useQuery({ queryKey: ["dna", userId, dnaRound], queryFn: () => api.getStyleProfile({ userId }) });
   const insights = useInsights(userId);
@@ -5715,6 +5947,11 @@ function Profile({ userId, name, email, authProvider, googleLinked, onGoogleUnli
               ))}
             </ul>
           )}
+      </section>
+
+      <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="Your profile details">
+        <h2 className="text-[11px] font-bold tracking-[0.22em] uppercase" style={{ color: "var(--dim)" }}>Your Profile — Name &amp; Style Notes</h2>
+        <ProfileDetails userId={userId} email={email} onSaved={onProfileSaved} toast={toast} />
       </section>
 
       <section className="mt-6 rounded-3xl border p-6" style={{ background: "var(--surface)", borderColor: "var(--border)" }} aria-label="AI Scan settings">
@@ -5816,14 +6053,29 @@ function PrivacyPolicyPage({ email, isPlaceholder }: { email: string; isPlacehol
 
       <LegalSection title="Your rights under the DPDP Act">
         <p><strong style={{ color: "var(--text)" }}>Access</strong> — you can see everything we hold about you in the app, and download it any time from Profile → Your Data → Export My Data (JSON).</p>
-        <p><strong style={{ color: "var(--text)" }}>Correction</strong> — wardrobe pieces, photos and profile details are editable in the app; fix anything that's wrong and the change takes effect immediately.</p>
+        <p><strong style={{ color: "var(--text)" }}>Correction</strong> — your name and style notes are editable any time in Profile → Your Profile, and wardrobe pieces, photos and product links are editable in the wardrobe; fix anything that's wrong and the change takes effect immediately.</p>
         <p><strong style={{ color: "var(--text)" }}>Erasure</strong> — Profile → Your Data lets you delete all your wardrobe data, or delete your whole account permanently. Deleting your account removes your profile, sessions, wardrobe, stored photos, outfits, analyses, feedback, wear logs and every other record tied to your account, and the app reports exactly what was deleted.</p>
         <p><strong style={{ color: "var(--text)" }}>Withdraw consent</strong> — you can stop using the app and delete your account at any time; that is a complete withdrawal. Optional processing stops the moment you remove the data it uses (for example, deleting a photo removes it from storage and from any feature that used it).</p>
         <p><strong style={{ color: "var(--text)" }}>Grievance redressal</strong> — if you have a complaint or a data request we haven't answered, contact our Grievance Officer (below). You also have the right to complain to the Data Protection Board of India.</p>
       </LegalSection>
 
+      <LegalSection title="Data about other people">
+        <p>Some features ask you to note things about other people: the name of a friend who borrowed a piece (Swap &amp; Lend Circle), who saw an outfit (Repeat Radar's audience), and places you wore it. That information is <strong style={{ color: "var(--text)" }}>personal data about those people</strong>, and you are responsible for having a fair basis to enter it — only add what the person would be comfortable with, and a first name, nickname or group label ("College friends") is always enough. We process it only inside your account, to run the feature you used it in: we never contact those people, never share their names with anyone else, and never use them for marketing. If someone asks you to remove their name, delete or edit the entry (or your data) in the app — or they can contact the Grievance Officer below and we will remove it. The same minimisation applies in reverse: don't put other people's full names, phone numbers or addresses into free-text fields anywhere in the app.</p>
+      </LegalSection>
+
       <LegalSection title="How long we keep data">
-        <p>We keep your account data for as long as your account exists. Verification and password-reset codes expire in 10 minutes and are deleted when used. Sign-in sessions last 30 days. When you delete your data or your account, the records described above are permanently removed at that moment — there is no hidden retention period afterwards. If you stop using the app without deleting your account, your data remains stored so your wardrobe is there when you return; you can delete it at any time.</p>
+        <p>We keep your account and wardrobe data for as long as your account exists — and only for that long. The shorter-lived records have fixed retention periods, enforced automatically by a server-side cleanup that runs regularly:</p>
+        <p><strong style={{ color: "var(--text)" }}>One-time codes</strong> (email verification, password reset, account deletion, lockout unlock) — expire after <strong style={{ color: "var(--text)" }}>10 minutes</strong>, are deleted the moment they are used, and any left expired are purged by the cleanup.</p>
+        <p><strong style={{ color: "var(--text)" }}>Sign-in sessions</strong> — last <strong style={{ color: "var(--text)" }}>30 days</strong>; expired sessions are purged by the cleanup. Google sign-in attempts in flight expire after 10 minutes and are purged the same way.</p>
+        <p><strong style={{ color: "var(--text)" }}>Sign-in, reset and registration attempt records</strong> (the rate-limiting counters) — kept only while they can still affect a lockout: once the attempt window and any lock have passed, the cleanup deletes them.</p>
+        <p><strong style={{ color: "var(--text)" }}>AI scan counters</strong> (the per-account daily photo-read budget) — kept for the day they count, then deleted; the last-scan timestamp is deleted once it is two days old.</p>
+        <p><strong style={{ color: "var(--text)" }}>History inside your account</strong> — wear logs are kept to your most recent <strong style={{ color: "var(--text)" }}>2,000</strong> entries, feedback to the most recent <strong style={{ color: "var(--text)" }}>1,000</strong>, and purchase checks to the most recent <strong style={{ color: "var(--text)" }}>200</strong>; older entries are trimmed automatically as new ones arrive. The owner-only configuration audit log keeps its most recent 500 entries.</p>
+        <p>When you delete your data or your account, the records described above are permanently removed at that moment — there is no hidden retention period afterwards. If you stop using the app without deleting your account, your data remains stored so your wardrobe is there when you return; you can delete it at any time.</p>
+      </LegalSection>
+
+      <LegalSection title="If something goes wrong — security incidents">
+        <p>If you believe your account or data has been accessed by someone else, contact the Grievance Officer below <strong style={{ color: "var(--text)" }}>immediately</strong> — that email is also our incident contact — and use Profile → Password &amp; Sessions to change your password and sign out everywhere.</p>
+        <p>If we discover a personal-data breach, this is what happens: (1) we contain it — affected sessions and codes are revoked and the hole is closed; (2) we assess which accounts and what data were involved; (3) we notify the <strong style={{ color: "var(--text)" }}>Data Protection Board of India</strong> and every affected user, as the DPDP Act requires — affected users are told by email to their account address without undue delay, in plain language: what happened, what data was involved, what we have done, and what they should do (for example, change their password); and (4) we record the incident and the steps taken, and fix the root cause before restoring anything that was taken offline. We will never hide a breach that affects your data.</p>
       </LegalSection>
 
       <LegalSection title="Children's data">
@@ -5995,6 +6247,24 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     onSuccess: () => { setResetError(null); setResetStage("done"); },
     onError: (e) => setResetError(authErrorMessage(e)),
   });
+  /* Lockout escape hatch (audit M1): request an unlock code by
+     email, then redeem it to clear the lock. Same stage pattern as
+     reset — the request always "succeeds" generically, so the
+     modal advances to the code form either way; redeeming returns
+     it to Log In with the cleared notice. Errors get their own
+     slot inside the unlock views. */
+  const [unlockStage, setUnlockStage] = useState<"none" | "sent" | "done">("none");
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const unlockRequestMut = useMutation({
+    mutationFn: async (email: string) => await api.requestUnlockCode({ email }),
+    onSuccess: () => { setUnlockError(null); setUnlockStage("sent"); },
+    onError: (e) => setUnlockError(authErrorMessage(e)),
+  });
+  const unlockRedeemMut = useMutation({
+    mutationFn: async (a: { email: string; code: string }) => await api.redeemUnlockCode(a),
+    onSuccess: () => { setUnlockError(null); setUnlockStage("done"); setAuthError(null); },
+    onError: (e) => setUnlockError(authErrorMessage(e)),
+  });
 
   /* Google sign-in (OAuth 2.0, server-side flow): the login screen
      asks the server whether a Google OAuth client is configured —
@@ -6143,7 +6413,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
         {view === "brands" ? <Brands userId={user?.id ?? null} go={go} /> : null}
         {view === "privacy" ? <PrivacyPolicyPage email={grievanceQ.data?.email ?? "grievance@vesh.in"} isPlaceholder={grievanceQ.data?.isPlaceholder ?? true} /> : null}
         {view === "terms" ? <TermsPage /> : null}
-        {user && view === "profile" ? <Profile userId={user.id} name={user.name} email={user.email} authProvider={user.authProvider} googleLinked={user.googleLinked ?? false} onGoogleUnlinked={() => { const next = { ...user, googleLinked: false }; setUser(next); safeStore.set("ww-user", JSON.stringify(next)); }} onLogout={logout} toast={toast} /> : null}
+        {user && view === "profile" ? <Profile userId={user.id} name={user.name} email={user.email} authProvider={user.authProvider} googleLinked={user.googleLinked ?? false} onGoogleUnlinked={() => { const next = { ...user, googleLinked: false }; setUser(next); safeStore.set("ww-user", JSON.stringify(next)); }} onProfileSaved={(newName) => { const next = { ...user, name: newName }; setUser(next); safeStore.set("ww-user", JSON.stringify(next)); }} onLogout={logout} toast={toast} /> : null}
         {!user && APP_VIEWS.includes(view) ? (
           <div className="mx-auto max-w-md px-5 py-20 text-center">
             <p className="font-display text-3xl" style={{ color: "var(--text)" }}>Log in to open your wardrobe.</p>
@@ -6207,10 +6477,12 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
       </nav>
 
       {user ? <AskWearWise userId={user.id} go={go} toast={toast} /> : null}
-      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); setRegisterStage("none"); setVerifyError(null); }} busy={loginMut.isPending || demoMut.isPending || registerMut.isPending} error={authError}
+      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); setRegisterStage("none"); setVerifyError(null); setUnlockError(null); setUnlockStage("none"); }} busy={loginMut.isPending || demoMut.isPending || registerMut.isPending} error={authError}
         onLogin={(a) => loginMut.mutate(a)} onRegister={(a) => registerMut.mutate(a)} onDemo={() => demoMut.mutate()}
         onForgot={(email) => forgotMut.mutate(email)} onReset={(a) => resetMut.mutate(a)}
         resetBusy={forgotMut.isPending || resetMut.isPending} resetError={resetError} resetStage={resetStage}
+        onUnlockRequest={(email) => unlockRequestMut.mutate(email)} onUnlockRedeem={(a) => unlockRedeemMut.mutate(a)}
+        unlockBusy={unlockRequestMut.isPending || unlockRedeemMut.isPending} unlockError={unlockError} unlockStage={unlockStage}
         registerStage={registerStage}
         onVerify={(a) => verifyMut.mutate(a)} verifyBusy={verifyMut.isPending} verifyError={verifyError}
         onResendCode={(email) => resendCodeMut.mutate(email)} resendBusy={resendCodeMut.isPending}

@@ -10,6 +10,8 @@
 
 import { defineAction, z, type ActionsModule, type Ctx, type SpaceDb } from "./runtime";
 import { and, desc, eq, ne, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import { SecretContracts } from "./privileged";
 import * as schema from "./schema";
 
 /* ------------------------------------------------------------------ */
@@ -204,6 +206,36 @@ const photoArg = z.object({
   mimeType: z.string().max(60),
 });
 type PhotoArg = z.infer<typeof photoArg>;
+
+/* Product links (audit M5): a wardrobe item's productUrl is rendered
+   into an anchor href and the demo wardrobe is shared, so anything
+   that isn't a plain http(s) web address — javascript:, data:,
+   protocol-relative //host, bare text — is refused at the schema,
+   in addItem and updateItem alike. The empty string means "no link"
+   and is normalised to null by the handlers. Rows written before
+   this check existed are untouched: they still load, and the client
+   renders a link only when the stored value parses as http(s). */
+function isHttpWebUrl(value: string): boolean {
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch { return false; }
+}
+
+const productUrlArg = z.string().trim().max(600).refine(
+  (v) => v === "" || isHttpWebUrl(v),
+  { message: "Product link must be a web address starting with http:// or https:// — other link types (javascript:, data:, bare text) aren't allowed." },
+);
+
+/* Same-day wear dedup (audit M4): a piece's wear counts at most
+   once per UTC day, however many times it's logged. lastWornAt is
+   the record every wear path already maintains, so "worn today" is
+   a pure read of the row — no new table, and logChallengeWear's own
+   same-day refusal stays exactly as it was. */
+function wornAlreadyToday(lastWornAt: Date | null): boolean {
+  if (!lastWornAt) return false;
+  return lastWornAt.toISOString().slice(0, 10) === new Date(now()).toISOString().slice(0, 10);
+}
 
 const MAX_PHOTO_BYTES = 2_000_000; // ~2 MB decoded; the client downscales to well under this
 
@@ -663,6 +695,177 @@ async function getSetting(db: Db, key: string): Promise<string | null> {
 async function setSetting(db: Db, key: string, value: string): Promise<void> {
   await db.insert(schema.appSettings).values({ key, value, updatedAt: new Date() })
     .onConflictDoUpdate({ target: schema.appSettings.key, set: { value, updatedAt: new Date() } });
+}
+
+/* ------------------------------------------------------------------ */
+/* Secrets encryption at rest (audit M2)                              */
+/*                                                                     */
+/* The three provider secrets in app_settings — the Gemini API key,   */
+/* the Google OAuth client secret and the Resend API key — used to    */
+/* sit in the database as plaintext, so one leaked database file      */
+/* (backup, disk snapshot) exposed all three at once. They are now    */
+/* stored as AES-256-GCM ciphertext ("enc:v1:<iv>:<ciphertext>")      */
+/* under a key derived from the VESH_SETTINGS_KEY environment         */
+/* variable. The actual cryptography runs in the privileged host      */
+/* module (server/src/privileged.ts): action code never touches the   */
+/* env key — it hands plaintext in and gets ciphertext out — so the   */
+/* key material never enters the action worker, the database, the     */
+/* client bundle or any action response. Every action that can reach  */
+/* a secret declares SECRET_PRIVILEGED on itself.                     */
+/*                                                                     */
+/* Reads are transparent and forgiving by design: getSecretSetting    */
+/* decrypts an "enc:v1:" value, passes a legacy plaintext value       */
+/* through unchanged (so keys saved before encryption keep working),  */
+/* and opportunistically re-stores a plaintext value encrypted when   */
+/* an encryption key is available, so existing installs migrate       */
+/* themselves without the owner re-pasting anything. A value that     */
+/* fails to decrypt (wrong/rotated env key, corrupt row, or the
+   privileged layer unreachable) reads as "not configured" rather
+   than crashing its consumer — the owner re-saves the secret to
+   fix it. Rotation: decrypt also accepts ciphertext written
+   under VESH_SETTINGS_KEY_PREVIOUS (see
+   server/src/privileged.ts), and a value recovered under the old
+   key is re-stored encrypted under the new one by the migration
+   above. VESH_SETTINGS_KEY must be a long random string of at
+   least 32 bytes — see README.md / .env.example for the
+   rotation procedure.                                              */
+/*                                                                     */
+/* When VESH_SETTINGS_KEY is NOT set, behaviour is exactly the old    */
+/* plaintext behaviour — but not silently: each settings GET
+   reports that secret's own stored state (see
+   isSecretEncrypted), and a plaintext-mode save says so in its
+   response, while Profile shows the owner an honest "stored
+   unencrypted" warning. The standalone deploy sets the env var
+   in its server environment.                                     */
+/*                                                                     */
+/* Writes FAIL CLOSED (audit M2 follow-up): setSecretSetting never     */
+/* stores a secret as plaintext while an encryption key is            */
+/* configured. If the privileged layer is unreachable, the save is    */
+/* refused instead of quietly landing in plaintext with ok:true —     */
+/* and when the key state itself is unknown (privileged layer         */
+/* unreachable at all), the save is refused too, because storing      */
+/* then could silently be plaintext. Only when the privileged         */
+/* layer positively reports NO key configured does a save proceed     */
+/* in honest plaintext mode, and the response carries                 */
+/* storedUnencrypted:true so the owner is told at save time.         */
+/* ------------------------------------------------------------------ */
+
+/* The three secret keys (values of GEMINI_KEY_SETTING,
+   GOOGLE_CLIENT_SECRET_SETTING and RESEND_API_KEY_SETTING below)
+   are the only settings routed through getSecretSetting /
+   setSecretSetting; every other app_settings value (weather
+   cache, counters, owner id, grievance email, the public OAuth
+   client ID and redirect URI) stays plain via getSetting. */
+const SECRET_ENC_PREFIX = "enc:v1:";
+const SECRET_PRIVILEGED = [
+  SecretContracts.secretsStatus,
+  SecretContracts.encryptSecret,
+  SecretContracts.decryptSecret,
+];
+
+/* The encryption state of the server, asked of the privileged
+   layer, which owns the env key. Three states, because "I can't
+   reach the privileged layer" must never be confused with "no
+   key is configured": "keyed" (VESH_SETTINGS_KEY is set),
+   "unkeyed" (positively no key), "unreachable" (the privileged
+   call failed — the key state is unknown, so a write must fail
+   closed rather than guess). */
+async function secretEncryptionState(ctx: Ctx): Promise<"keyed" | "unkeyed" | "unreachable"> {
+  try {
+    const status = await ctx.executePrivileged(SecretContracts.secretsStatus, {});
+    return status.available ? "keyed" : "unkeyed";
+  } catch {
+    return "unreachable";
+  }
+}
+
+/* Per-secret encryption status (audit M2 follow-up): whether the
+   stored value for ONE secret is actually ciphertext, read from
+   the stored "enc:v1:" prefix — never from whether a key is
+   configured. A legacy plaintext secret reports false until it
+   has actually migrated to ciphertext, even when
+   VESH_SETTINGS_KEY is set. Call this BEFORE getSecretSetting:
+   a read migrates a plaintext value to ciphertext in place, so
+   checking after the read would report the migration, not the
+   state the secret was in when the caller asked. */
+async function isSecretEncrypted(db: Db, key: string): Promise<boolean> {
+  const raw = await getSetting(db, key);
+  return Boolean(raw && raw.startsWith(SECRET_ENC_PREFIX));
+}
+
+/* The one read path for the three provider secrets: decrypts
+   transparently, passes legacy plaintext through, and migrates a
+   plaintext value to ciphertext in place when an encryption key
+   is available (best-effort — a failed re-store never fails the
+   read). Every consumer of a secret goes through here, never
+   through getSetting directly. */
+async function getSecretSetting(ctx: Ctx, db: Db, key: string): Promise<string | null> {
+  const raw = await getSetting(db, key);
+  if (!raw) return null;
+  if (raw.startsWith(SECRET_ENC_PREFIX)) {
+    try {
+      const result = await ctx.executePrivileged(SecretContracts.decryptSecret, { stored: raw });
+      /* Rotation: a value recovered under the previous key is
+         re-stored encrypted under the current key, so the
+         rotation finishes itself on read (best-effort — a failed
+         re-store never fails the read, and the plaintext serves
+         this call either way). */
+      if (result.plaintext !== null && result.rotated) {
+        try {
+          const reEncrypted = await ctx.executePrivileged(SecretContracts.encryptSecret, { plaintext: result.plaintext });
+          if (reEncrypted.encrypted) await setSetting(db, key, reEncrypted.stored);
+        } catch { /* rotation migration is opportunistic — never fail a read over it */ }
+      }
+      return result.plaintext;
+    } catch {
+      return null;
+    }
+  }
+  /* Legacy plaintext: still fully usable. When an encryption key
+     is configured, re-store it encrypted so the install migrates
+     itself — best-effort, the plaintext read serves this call
+     either way. */
+  try {
+    const result = await ctx.executePrivileged(SecretContracts.encryptSecret, { plaintext: raw });
+    if (result.encrypted) await setSetting(db, key, result.stored);
+  } catch { /* migration is opportunistic — never fail a read over it */ }
+  return raw;
+}
+
+/* The one write path for the three provider secrets — FAIL
+   CLOSED (audit M2 follow-up). Returns whether the stored value
+   is ciphertext, so the caller can tell the owner when a save
+   landed in honest plaintext mode. "keyed": the value is
+   encrypted, and ANY failure to encrypt (privileged layer
+   unreachable, or an unencrypted answer back) refuses the save
+   with a clear error — a provider secret never silently lands
+   in plaintext with ok:true. "unreachable": the key state is
+   unknown, so the save is refused too — storing then could
+   silently be plaintext. "unkeyed": no key is configured, so
+   the save proceeds in the pre-M2 plaintext mode, honestly
+   reported (storedUnencrypted:true). */
+async function setSecretSetting(ctx: Ctx, db: Db, key: string, value: string): Promise<{ encrypted: boolean; storedUnencrypted: boolean }> {
+  const state = await secretEncryptionState(ctx);
+  if (state === "unreachable") {
+    throw new Error("Couldn't reach the encryption service, so that secret wasn't saved — without it I can't tell whether an encryption key is configured, and storing the secret now could leave it as plain text. Try again in a moment.");
+  }
+  let result;
+  try {
+    result = await ctx.executePrivileged(SecretContracts.encryptSecret, { plaintext: value });
+  } catch {
+    if (state === "keyed") {
+      throw new Error("Couldn't encrypt that secret — the encryption service is unavailable, so nothing was saved. Try again in a moment.");
+    }
+    /* Unkeyed and the encrypt call itself failed: the privileged
+       layer is up (secretsStatus answered) but encrypt threw —
+       refuse rather than guess, same as the keyed case. */
+    throw new Error("Couldn't encrypt that secret — the encryption service failed, so nothing was saved. Try again in a moment.");
+  }
+  if (state === "keyed" && !result.encrypted) {
+    throw new Error("Couldn't encrypt that secret — the encryption service returned it unencrypted, so nothing was saved. Try again in a moment.");
+  }
+  await setSetting(db, key, result.stored);
+  return { encrypted: result.encrypted, storedUnencrypted: !result.encrypted };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1695,6 +1898,36 @@ const RESET_MAX_FAILURES = LOGIN_MAX_FAILURES;
 const RESET_FAILED_MESSAGE = "That code doesn't match or has expired — check the code, or request a new one.";
 const RESET_LOCKED_MESSAGE = "Too many reset attempts — try again in a few minutes.";
 
+/* Lockout escape hatch (audit M1, migration 0017): the per-email
+   lockouts above are a hard refusal with no way out, so anyone who
+   knows a victim's email can keep re-locking it forever. The escape
+   hatch is a 6-digit unlock code emailed to the account's own
+   address — the same code machinery as reset/verify/delete — which
+   clears BOTH lockout counters for that email when redeemed. Only
+   the account holder can receive the code, so the hatch can't be
+   used to bypass the lockout, only to end it early. Requests are
+   throttled like reset requests (at most UNLOCK_REQ_MAX mints per
+   rolling hour, and a live code is never re-minted), and both
+   actions keep the generic-response rules: the request always
+   answers the same success, and a wrong code is indistinguishable
+   from an unknown email. No CAPTCHA — none is available. Unlock
+   code entries throttle in register_attempts under "unlock:<email>"
+   (5 in 15 minutes), exactly like verification codes. */
+const UNLOCK_REQ_MAX_PER_HOUR = 5;
+const UNLOCK_FAILED_MESSAGE = "That unlock code doesn't match or has expired — check the code, or request a new one.";
+const UNLOCK_LOCKED_MESSAGE = "Too many unlock attempts — try again in a few minutes.";
+
+/* True when either lockout (login or reset) is currently active
+   for an email — the condition the escape hatch exists for. */
+async function isEmailLockedOut(db: Db, email: string): Promise<boolean> {
+  const loginRows = await db.select().from(schema.loginAttempts)
+    .where(eq(schema.loginAttempts.email, email)).limit(1);
+  if (loginRows[0]?.lockedUntil && loginRows[0].lockedUntil.getTime() > now()) return true;
+  const resetRows = await db.select().from(schema.resetAttempts)
+    .where(eq(schema.resetAttempts.email, email)).limit(1);
+  return Boolean(resetRows[0]?.lockedUntil && resetRows[0].lockedUntil.getTime() > now());
+}
+
 async function recordResetFailure(db: Db, email: string): Promise<void> {
   const t = now();
   const newCount = sql`case when ${t} - reset_attempts.last_attempt_at < ${LOGIN_WINDOW_MS} then reset_attempts.failed_count + 1 else 1 end`;
@@ -1985,13 +2218,16 @@ async function trimUserRows(db: Db, table: "buy_analyses" | "feedback" | "wear_l
   ));
 }
 
-/* The janitor (H8): removes rows whose only job was to exist for a
-   while — expired sessions, expired Google OAuth states, expired
-   code rows (reset / verification / deletion), throttle rows whose
-   window and lock have both passed, and yesterday's vision / reset
-   counters. Runs lazily from the auth actions, throttled to once
-   per 10 minutes per process; every delete is idempotent, so two
-   processes racing it is harmless. */
+/* The janitor (H8, extended by audit M6): removes rows whose only
+   job was to exist for a while — expired sessions, expired Google
+   OAuth states, expired code rows (reset / verification / deletion
+   / unlock), throttle rows whose window and lock have both passed,
+   yesterday's vision / reset counters, stale per-account vision
+   cooldown stamps, and config-audit history beyond the newest 500
+   entries. The retention periods this implements are the ones the
+   Privacy Policy states. Runs lazily from the auth actions,
+   throttled to once per 10 minutes per process; every delete is
+   idempotent, so two processes racing it is harmless. */
 let janitorLastRun = 0;
 
 async function runJanitor(db: Db): Promise<void> {
@@ -2001,6 +2237,7 @@ async function runJanitor(db: Db): Promise<void> {
   await db.delete(schema.passwordResets).where(sql`${schema.passwordResets.expiresAt} <= ${t}`);
   await db.delete(schema.emailVerifications).where(sql`${schema.emailVerifications.expiresAt} <= ${t}`);
   await db.delete(schema.deleteCodes).where(sql`${schema.deleteCodes.expiresAt} <= ${t}`);
+  await db.delete(schema.unlockCodes).where(sql`${schema.unlockCodes.expiresAt} <= ${t}`);
   const staleBefore = t - LOGIN_WINDOW_MS;
   await db.delete(schema.loginAttempts).where(sql`
     ${schema.loginAttempts.lastAttemptAt} < ${staleBefore}
@@ -2011,15 +2248,27 @@ async function runJanitor(db: Db): Promise<void> {
   await db.delete(schema.registerAttempts).where(sql`
     ${schema.registerAttempts.lastAttemptAt} < ${staleBefore}
     and (${schema.registerAttempts.lockedUntil} is null or ${schema.registerAttempts.lockedUntil} <= ${t})`);
+  /* Retention (audit M6): the owner config-audit log keeps only its
+     newest 500 entries — it is an accountability trail, not an
+     archive, and the Privacy Policy says so. */
+  await db.run(sql.raw(
+    `delete from config_audit_log where id not in (select id from config_audit_log order by id desc limit 500)`,
+  ));
   /* Counter keys: today's vision counters and live windows stay;
-     anything older is swept. */
+     anything older is swept. A vision cooldown stamp (visionlast:)
+     is meaningless once it is two days old, so those go too. */
   const today = new Date(t).toISOString().slice(0, 10);
   const settingRows = await db.select({ key: schema.appSettings.key, value: schema.appSettings.value })
     .from(schema.appSettings);
   for (const row of settingRows) {
     if (row.key.startsWith("visionday:") && !row.key.endsWith(`:${today}`)) {
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
-    } else if (row.key.startsWith("resetreq:") || row.key === "googleauth:starts") {
+    } else if (row.key.startsWith("visionlast:")) {
+      const stamp = Number.parseInt(row.value, 10);
+      if (!Number.isFinite(stamp) || t - stamp >= 2 * DAY) {
+        await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
+      }
+    } else if (row.key.startsWith("resetreq:") || row.key.startsWith("unlockreq:") || row.key === "googleauth:starts") {
       try {
         const parsed = JSON.parse(row.value) as WindowCounter;
         if (typeof parsed.start !== "number" || t - parsed.start >= HOUR_MS) {
@@ -2044,7 +2293,7 @@ async function maybeRunJanitor(db: Db): Promise<void> {
    Only its SHA-256 hash is stored. */
 async function mintCode(
   db: Db,
-  table: typeof schema.passwordResets | typeof schema.emailVerifications | typeof schema.deleteCodes,
+  table: typeof schema.passwordResets | typeof schema.emailVerifications | typeof schema.deleteCodes | typeof schema.unlockCodes,
   email: string,
 ): Promise<string> {
   const rand = new Uint32Array(1);
@@ -2127,9 +2376,9 @@ const GOOGLE_NOT_CONFIGURED_MESSAGE = "Google sign-in isn't set up yet — it ne
 
 type GoogleOAuthConfig = { clientId: string; clientSecret: string; redirectUri: string };
 
-async function getGoogleOAuthConfig(db: Db): Promise<GoogleOAuthConfig | null> {
+async function getGoogleOAuthConfig(ctx: Ctx, db: Db): Promise<GoogleOAuthConfig | null> {
   const clientId = await getSetting(db, GOOGLE_CLIENT_ID_SETTING);
-  const clientSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+  const clientSecret = await getSecretSetting(ctx, db, GOOGLE_CLIENT_SECRET_SETTING);
   const redirectUri = await getSetting(db, GOOGLE_REDIRECT_URI_SETTING);
   if (!clientId || !clientSecret || !redirectUri) return null;
   return { clientId, clientSecret, redirectUri };
@@ -2200,12 +2449,28 @@ async function probeResendKey(apiKey: string): Promise<"ok" | "invalid" | "unrea
   }
 }
 
-/* The three kinds of 6-digit code email the app sends. All share the
+/* The four kinds of 6-digit code email the app sends. All share the
    reset machinery's rules (10-minute, single-use codes) and delivery
    channels; only the copy differs. */
-type CodePurpose = "reset" | "verify" | "delete";
+type CodePurpose = "reset" | "verify" | "delete" | "unlock";
 
 function codeEmailCopy(purpose: CodePurpose, name: string, code: string): { subject: string; lines: string[] } {
+  if (purpose === "unlock") {
+    return {
+      subject: "Your Vesh sign-in unlock code",
+      lines: [
+        `Hi ${name},`,
+        "",
+        `Your Vesh unlock code is: ${code}`,
+        "",
+        "Enter this code in the Vesh app within 10 minutes to clear the sign-in lock on your account, then log in with your password as usual. The code works once.",
+        "",
+        "If you didn't ask to unlock your account, ignore this email — the lock lifts on its own shortly, and your password is unchanged.",
+        "",
+        "— Vesh",
+      ],
+    };
+  }
   if (purpose === "delete") {
     return {
       subject: "Your Vesh account deletion code",
@@ -2260,8 +2525,8 @@ function codeEmailCopy(purpose: CodePurpose, name: string, code: string): { subj
    "no-email-channel" when Email Settings aren't configured at all —
    the honest standalone state where the code exists but nothing can
    mail it. The caller never exposes any of this to the requester. */
-async function sendCodeViaResend(db: Db, to: string, name: string, code: string, purpose: CodePurpose): Promise<string> {
-  const apiKey = await getSetting(db, RESEND_API_KEY_SETTING);
+async function sendCodeViaResend(ctx: Ctx, db: Db, to: string, name: string, code: string, purpose: CodePurpose): Promise<string> {
+  const apiKey = await getSecretSetting(ctx, db, RESEND_API_KEY_SETTING);
   const from = await getSetting(db, RESEND_FROM_SETTING);
   if (!apiKey || !from) return "no-email-channel";
   const copy = codeEmailCopy(purpose, name, code);
@@ -2304,7 +2569,7 @@ async function deliverCodeEmail(
 ): Promise<string> {
   if (typeof ctx.agent?.spawnTask === "function") {
     const copy = codeEmailCopy(args.purpose, args.name, args.code);
-    const taskLabel = args.purpose === "verify" ? "email-verification" : args.purpose === "delete" ? "account-deletion" : "password-reset";
+    const taskLabel = args.purpose === "verify" ? "email-verification" : args.purpose === "delete" ? "account-deletion" : args.purpose === "unlock" ? "account-unlock" : "password-reset";
     try {
       const task = await ctx.agent.spawnTask(
         [
@@ -2324,7 +2589,7 @@ async function deliverCodeEmail(
       return "task-failed";
     }
   }
-  return sendCodeViaResend(db, args.to, args.name, args.code, args.purpose);
+  return sendCodeViaResend(ctx, db, args.to, args.name, args.code, args.purpose);
 }
 
 /* Signs a user in from a VERIFIED Google identity (email + name +
@@ -2553,7 +2818,8 @@ const deleteAccountResponse = z.object({
 
 export const Actions = {
   register: defineAction({
-    description: "Starts account creation: requires consent to the Terms of Service + Privacy Policy and an 18+ confirmation (both recorded on the account), creates the account UNVERIFIED with a PBKDF2-hashed password, seeds the real branded wardrobe, and emails a 6-digit verification code through the same channel password reset uses (agent Gmail on the hosted app, Resend on standalone when configured). No session is issued — the account cannot sign in until verifyEmail redeems the code. The response is always the same generic success: a duplicate email, a throttled address and a fresh signup are indistinguishable, so registration never reveals whether an email already has an account. Rate-limited per email and through a server-wide bucket (5 per email / 50 global inside 15 minutes locks for 15 minutes). The first password account on a fresh install also claims app ownership (see getOwnerId).",
+    privileged: SECRET_PRIVILEGED,
+    description: "Starts account creation: requires consent to the Terms of Service + Privacy Policy and an 18+ confirmation (both recorded on the account), creates the account UNVERIFIED with a PBKDF2-hashed password, seeds the real branded wardrobe, and emails a 6-digit verification code through the same channel password reset uses (agent Gmail on the hosted app, Resend on standalone when configured). No session is issued — the account cannot sign in until verifyEmail redeems the code. The response is always the same generic success: a duplicate email, a throttled address and a fresh signup are indistinguishable, so registration never reveals whether an email already has an account. Re-registering an unverified email only refreshes its verification code — the stored password is never overwritten (audit H-NEW1). Rate-limited per email and through a server-wide bucket (5 per email / 50 global inside 15 minutes locks for 15 minutes). The first password account on a fresh install also claims app ownership (see getOwnerId).",
     request: z.object({
       name: z.string().min(1).max(80),
       email: z.string().email().max(120),
@@ -2592,25 +2858,27 @@ export const Actions = {
         /* Duplicate email: the response stays the generic success.
            A VERIFIED account (or the demo / a Google account) is
            left completely untouched — no code, no changes. An
-           UNVERIFIED password account is treated as the same person
-           restarting signup (they can't have used the app yet):
-           refresh the name, password and consent from this attempt
-           and send a fresh code, so a typo'd first try isn't a
-           dead end. */
+           UNVERIFIED password account gets its verification code
+           refreshed ONLY — the stored password, name and consent
+           are never overwritten (audit H-NEW1: the old code
+           re-set the password from this attempt, so anyone who
+           knew an unverified email could choose the account's
+           password, and it went live the moment the real owner
+           verified; it also let an attacker DoS the owner's
+           chosen password). Refreshing the code is safe to offer
+           to anyone who knows the email: the code goes to the
+           owner's inbox, and only the inbox holder can redeem
+           it — the account's password is whatever the original
+           signup chose, until the owner changes it themselves. */
         if (existing.authProvider === "password" && existing.emailVerified === 0
           && existing.email !== DEMO_EMAIL) {
-          await db.update(schema.profiles).set({
-            name: args.name.trim(),
-            passwordHash: await hashPassword(args.password),
-            consentAt: new Date(),
-          }).where(eq(schema.profiles.id, existing.id));
           const codeRows = await db.select().from(schema.emailVerifications)
             .where(eq(schema.emailVerifications.email, email)).limit(1);
           const tooSoon = Boolean(codeRows[0] && now() - codeRows[0].createdAt.getTime() < 60_000);
           if (!tooSoon) {
             const code = await mintCode(db, schema.emailVerifications, email);
             const delivery = await deliverCodeEmail(ctx, db, {
-              to: email, name: args.name.trim(), code, purpose: "verify",
+              to: email, name: existing.name, code, purpose: "verify",
             });
             await db.update(schema.emailVerifications).set({ delivery })
               .where(eq(schema.emailVerifications.email, email));
@@ -2699,6 +2967,7 @@ export const Actions = {
   }),
 
   resendVerificationCode: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Resends the registration verification code: if an unverified password account exists for the email, mints a fresh 6-digit code (10 minutes, single-use) and emails it through the same channel as registration. The response is always the same generic success, so it never reveals whether an account exists or whether it still needs verifying. A code sent less than a minute ago is not re-sent.",
     request: z.object({ email: z.string().email().max(120) }),
     response: z.object({ ok: z.literal(true) }),
@@ -2939,6 +3208,7 @@ export const Actions = {
   }),
 
   requestDeleteAccountCode: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Account deletion, step 1 for Google-only accounts (audit H9): emails a fresh 6-digit deletion-confirmation code to the account's own email address (only its SHA-256 hash is stored; 10 minutes, single-use, in its own delete_codes table so it can never double as a reset or verification code). Google-only accounts use this because they have no password to confirm with, and typing the account email — which Profile displays — was too weak. Password accounts don't need it and are told to confirm with their password instead. A code minted less than a minute ago is not re-sent.",
     request: z.object({ ...authFields }),
     response: z.object({ ok: z.literal(true) }),
@@ -2995,23 +3265,25 @@ export const Actions = {
   }),
 
   getGoogleAuthStatus: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Google sign-in availability for the login screen: whether a Google OAuth client is configured server-side, plus the client ID (public by design in OAuth). The client secret is never returned by any action. When this reports not configured, the login screen shows “Google sign-in isn't set up yet” instead of a broken button.",
     request: z.object({}),
     response: z.object({ configured: z.boolean(), clientId: z.string().nullable() }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
-      const config = await getGoogleOAuthConfig(db);
+      const config = await getGoogleOAuthConfig(ctx, db);
       return { configured: config !== null, clientId: config?.clientId ?? null };
     },
   }),
 
   startGoogleAuth: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Begins Google sign-in (OAuth 2.0 authorization-code flow): mints a random state + nonce, stores only the state's SHA-256 hash server-side (10 minutes, single-use), and returns Google's authorization URL for the browser to open. Fails with a plain not-set-up message when no Google OAuth client is configured. Throttled server-wide (audit H3): at most 30 flow starts per rolling hour — the action is unauthenticated, and the runtime exposes no client IP, so the cap is a server-wide window (the same honest workaround registration uses).",
     request: z.object({}),
     response: z.object({ url: z.string() }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
-      const config = await getGoogleOAuthConfig(db);
+      const config = await getGoogleOAuthConfig(ctx, db);
       if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
       /* Flow-start throttle (audit H3): this action is
          unauthenticated, so an unthrottled caller could mint
@@ -3047,6 +3319,7 @@ export const Actions = {
   }),
 
   googleSignIn: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token with Google (audience, issuer, expiry, verified email and nonce are all checked), then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message. Failures count against a bucket keyed by the presented state (audit H3), never a global bucket — forged callbacks can no longer lock Google sign-in for everyone.",
     request: z.object({
       code: z.string().min(1).max(4096),
@@ -3055,7 +3328,7 @@ export const Actions = {
     response: authResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const config = await getGoogleOAuthConfig(db);
+      const config = await getGoogleOAuthConfig(ctx, db);
       if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
       /* Rate limiting, per state (audit H3): this callback's
          failures count against a bucket keyed by the hash of the
@@ -3138,6 +3411,7 @@ export const Actions = {
   }),
 
   getGoogleSettings: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Google Sign-In settings: reports whether Google sign-in is configured and whether the caller is the app owner. The owner also sees the OAuth client ID and redirect URI (the client ID is public by design in OAuth); non-owners see only the configured state. The client secret is never returned — only whether one is saved.",
     request: z.object({ ...authFields }),
     response: z.object({
@@ -3146,13 +3420,18 @@ export const Actions = {
       redirectUri: z.string(),
       secretConfigured: z.boolean(),
       isOwner: z.boolean(),
+      secretsEncrypted: z.boolean(),
     }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const clientId = (await getSetting(db, GOOGLE_CLIENT_ID_SETTING)) ?? "";
       const redirectUri = (await getSetting(db, GOOGLE_REDIRECT_URI_SETTING)) ?? "";
-      const secret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      /* Per-secret status (audit M2 follow-up): read BEFORE
+         getSecretSetting, whose read migrates a plaintext value
+         to ciphertext in place. */
+      const secretEncrypted = await isSecretEncrypted(db, GOOGLE_CLIENT_SECRET_SETTING);
+      const secret = await getSecretSetting(ctx, db, GOOGLE_CLIENT_SECRET_SETTING);
       const owner = await isOwner(db, userId);
       return {
         configured: Boolean(clientId && redirectUri && secret),
@@ -3162,12 +3441,18 @@ export const Actions = {
         redirectUri: owner ? redirectUri : "",
         secretConfigured: Boolean(secret),
         isOwner: owner,
+        /* Audit M2: whether THIS stored client secret is actually
+           ciphertext at rest — a legacy plaintext secret reports
+           false until it has really migrated, even when a key
+           is configured server-side. */
+        secretsEncrypted: secretEncrypted,
       };
     },
   }),
 
   saveGoogleSettings: defineAction({
-    description: "Google Sign-In settings (owner-only, password re-confirmed, audit-logged): saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). The redirect URI must be one of this app's own addresses (vesh.in or localhost) — anything else is refused. All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all.",
+    privileged: SECRET_PRIVILEGED,
+    description: "Google Sign-In settings (owner-only, password re-confirmed, audit-logged): saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). The redirect URI must be one of this app's own addresses (vesh.in or localhost) — anything else is refused. All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all. The secret save fails closed (audit M2 follow-up): if the encryption service is unavailable while a key is configured, nothing at all is saved; if no encryption key is configured, the secret is stored as plain text and the response says so (storedUnencrypted:true).",
     request: z.object({
       ...authFields,
       password: z.string().min(1).max(200),
@@ -3175,8 +3460,8 @@ export const Actions = {
       clientSecret: z.string().max(200).optional(),
       redirectUri: z.string().url().max(500),
     }),
-    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+    response: z.object({ ok: z.literal(true), configured: z.boolean(), storedUnencrypted: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean; storedUnencrypted: boolean }> {
       const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       const clientId = args.clientId.trim();
@@ -3188,18 +3473,27 @@ export const Actions = {
         throw new Error("That redirect URI isn't one of this app's own addresses — only the app's own site (vesh.in) or localhost can be saved, so a swapped OAuth client can't send sign-ins somewhere else. Nothing was saved.");
       }
       const newSecret = args.clientSecret?.trim() ?? "";
-      const existingSecret = await getSetting(db, GOOGLE_CLIENT_SECRET_SETTING);
+      const existingSecret = await getSecretSetting(ctx, db, GOOGLE_CLIENT_SECRET_SETTING);
       if (!newSecret && !existingSecret) {
         throw new Error("Paste the OAuth client secret too — Google sign-in can't run without it. It's stored only on the server and never shown again.");
       }
+      /* The secret goes FIRST, so a fail-closed refusal (encryption
+         unavailable while a key is configured) saves nothing at
+         all — not even the client ID / redirect URI. */
+      let storedUnencrypted = false;
+      if (newSecret) {
+        const outcome = await setSecretSetting(ctx, db, GOOGLE_CLIENT_SECRET_SETTING, newSecret);
+        storedUnencrypted = outcome.storedUnencrypted;
+      } else {
+        storedUnencrypted = !(await isSecretEncrypted(db, GOOGLE_CLIENT_SECRET_SETTING));
+      }
       await setSetting(db, GOOGLE_CLIENT_ID_SETTING, clientId);
       await setSetting(db, GOOGLE_REDIRECT_URI_SETTING, redirectUri);
-      if (newSecret) await setSetting(db, GOOGLE_CLIENT_SECRET_SETTING, newSecret);
       await logConfigChange(db, owner, newSecret
         ? "Saved Google sign-in settings (client ID, redirect URI and client secret)"
         : "Saved Google sign-in settings (client ID and redirect URI; secret unchanged)");
       ctx.invalidateQueries();
-      return { ok: true, configured: true };
+      return { ok: true, configured: true, storedUnencrypted };
     },
   }),
 
@@ -3220,6 +3514,7 @@ export const Actions = {
   }),
 
   getEmailSettings: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Email settings: reports whether password-reset email via Resend is configured and whether the caller is the app owner. The owner also sees the saved From address (the public sender address); non-owners see only the configured state. The Resend API key is never returned — only whether one is saved.",
     request: z.object({ ...authFields }),
     response: z.object({
@@ -3227,32 +3522,43 @@ export const Actions = {
       fromAddress: z.string(),
       keyConfigured: z.boolean(),
       isOwner: z.boolean(),
+      secretsEncrypted: z.boolean(),
     }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const fromAddress = (await getSetting(db, RESEND_FROM_SETTING)) ?? "";
-      const key = await getSetting(db, RESEND_API_KEY_SETTING);
+      /* Per-secret status (audit M2 follow-up): read BEFORE
+         getSecretSetting, whose read migrates a plaintext value
+         to ciphertext in place. */
+      const keyEncrypted = await isSecretEncrypted(db, RESEND_API_KEY_SETTING);
+      const key = await getSecretSetting(ctx, db, RESEND_API_KEY_SETTING);
       const owner = await isOwner(db, userId);
       return {
         configured: Boolean(fromAddress && key),
         fromAddress: owner ? fromAddress : "",
         keyConfigured: Boolean(key),
         isOwner: owner,
+        /* Audit M2: whether THIS stored Resend key is actually
+           ciphertext at rest — a legacy plaintext key reports
+           false until it has really migrated, even when a key
+           is configured server-side. */
+        secretsEncrypted: keyEncrypted,
       };
     },
   }),
 
   saveEmailSettings: defineAction({
-    description: "Email settings (owner-only, password re-confirmed, audit-logged): saves the Resend API key and From address server-side (app_settings) for password-reset email on a standalone server. A newly pasted key is verified against Resend before it is stored — a rejected key is not saved; re-saving with the key left blank keeps the key already stored. The key is never returned by any action.",
+    privileged: SECRET_PRIVILEGED,
+    description: "Email settings (owner-only, password re-confirmed, audit-logged): saves the Resend API key and From address server-side (app_settings) for password-reset email on a standalone server. A newly pasted key is verified against Resend before it is stored — a rejected key is not saved; re-saving with the key left blank keeps the key already stored. The key is never returned by any action. The key save fails closed (audit M2 follow-up): if the encryption service is unavailable while a key is configured, nothing at all is saved; if no encryption key is configured, the key is stored as plain text and the response says so (storedUnencrypted:true).",
     request: z.object({
       ...authFields,
       password: z.string().min(1).max(200),
       apiKey: z.string().max(200).optional(),
       fromAddress: z.string().min(3).max(320),
     }),
-    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+    response: z.object({ ok: z.literal(true), configured: z.boolean(), storedUnencrypted: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean; storedUnencrypted: boolean }> {
       const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       const from = parseFromAddress(args.fromAddress);
@@ -3260,7 +3566,7 @@ export const Actions = {
         throw new Error("That From address doesn't parse — use the form Vesh <hello@vesh.in> or a bare address. Nothing was saved.");
       }
       const newKey = args.apiKey?.trim() ?? "";
-      const existingKey = await getSetting(db, RESEND_API_KEY_SETTING);
+      const existingKey = await getSecretSetting(ctx, db, RESEND_API_KEY_SETTING);
       if (!newKey && !existingKey) {
         throw new Error("Paste the Resend API key too — reset emails can't be sent without it. It's stored only on the server and never shown again.");
       }
@@ -3279,14 +3585,23 @@ export const Actions = {
         if (verdict === "unexpected") {
           throw new Error("Resend answered in an unexpected way while checking that key — nothing was saved. Try again in a moment.");
         }
-        await setSetting(db, RESEND_API_KEY_SETTING, newKey);
+      }
+      /* The key goes FIRST, so a fail-closed refusal (encryption
+         unavailable while a key is configured) saves nothing at
+         all — not even the From address. */
+      let storedUnencrypted = false;
+      if (newKey) {
+        const outcome = await setSecretSetting(ctx, db, RESEND_API_KEY_SETTING, newKey);
+        storedUnencrypted = outcome.storedUnencrypted;
+      } else {
+        storedUnencrypted = !(await isSecretEncrypted(db, RESEND_API_KEY_SETTING));
       }
       await setSetting(db, RESEND_FROM_SETTING, from);
       await logConfigChange(db, owner, newKey
         ? "Saved email settings (Resend API key and From address)"
         : "Saved email settings (From address; Resend key unchanged)");
       ctx.invalidateQueries();
-      return { ok: true, configured: true };
+      return { ok: true, configured: true, storedUnencrypted };
     },
   }),
 
@@ -3306,6 +3621,7 @@ export const Actions = {
   }),
 
   requestPasswordReset: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Password reset, step 1: if a password account exists for the email, generates a 6-digit reset code (only its SHA-256 hash is stored; it expires in 10 minutes and works once) and emails it — through the user's agent via Gmail on the hosted app, or through Resend on a standalone server when Email Settings are configured (otherwise the row honestly records “no-email-channel”). The response is always the same generic success, so it never reveals whether an account exists. Requests are throttled (audit H2): at most 5 codes are minted per email per rolling hour, and while a code is still live it is never re-minted or re-emailed — further requests return the same generic success and send nothing, so reset requests can't be used to email-bomb an address or kill an in-flight code.",
     request: z.object({ email: z.string().email().max(120) }),
     response: z.object({ ok: z.literal(true) }),
@@ -3414,26 +3730,112 @@ export const Actions = {
     },
   }),
 
+  requestUnlockCode: defineAction({
+    privileged: SECRET_PRIVILEGED,
+    description: "Lockout escape hatch, step 1 (audit M1): when an email is locked out of sign-in or password reset (5 failures in 15 minutes), emails a 6-digit unlock code to the account's own address (only its SHA-256 hash is stored; 10 minutes, single-use, in its own unlock_codes table). Redeeming it via redeemUnlockCode clears both lockout counters for the email. The response is always the same generic success — whether the email is locked, unlocked, unknown or the demo account — so it never reveals whether an account exists or is locked. Minting is throttled like reset requests: at most 5 codes per email per rolling hour, and a still-live code is never re-minted or re-emailed.",
+    request: z.object({ email: z.string().email().max(120) }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      const rows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const profile = rows[0];
+      /* Only a real account that is actually locked out gets a
+         code: unknown emails, unlocked accounts, the demo account
+         (passwordless — demoLogin is never locked) and Google-only
+         accounts (no password sign-in to unlock; Google sign-in
+         has its own per-state buckets) all get the identical
+         silent success with nothing minted or emailed. */
+      if (profile && profile.authProvider !== "demo" && email !== DEMO_EMAIL
+        && profile.passwordHash
+        && (await isEmailLockedOut(db, email))) {
+        const existingRows = await db.select().from(schema.unlockCodes)
+          .where(eq(schema.unlockCodes.email, email)).limit(1);
+        /* A live code is never re-minted (same rule as reset,
+           audit H2): the holder already has a working code, so
+           re-requesting can't kill it or spam the inbox. */
+        const liveCode = Boolean(existingRows[0] && existingRows[0].expiresAt.getTime() > now());
+        const reqKey = `unlockreq:${email}`;
+        const overCap = !liveCode
+          && (await readWindowCount(db, reqKey, HOUR_MS)) >= UNLOCK_REQ_MAX_PER_HOUR;
+        if (!liveCode && !overCap) {
+          await bumpWindowCount(db, reqKey, HOUR_MS);
+          const code = await mintCode(db, schema.unlockCodes, email);
+          const delivery = await deliverCodeEmail(ctx, db, {
+            to: email, name: profile.name, code, purpose: "unlock",
+          });
+          await db.update(schema.unlockCodes).set({ delivery })
+            .where(eq(schema.unlockCodes.email, email));
+        }
+      }
+      return { ok: true };
+    },
+  }),
+
+  redeemUnlockCode: defineAction({
+    description: "Lockout escape hatch, step 2 (audit M1): redeems an unlock code — deletes the code (single-use) and clears BOTH lockout counters for the email (login_attempts and reset_attempts), so the account holder can sign in (or reset) again immediately instead of waiting out a lock an attacker may have caused. It does NOT sign anyone in and never touches the password — the normal login still has to succeed afterwards. Wrong, expired or unknown codes all fail with the same generic message and count toward an unlock throttle (5 failures in 15 minutes locks unlock attempts for that email for 15 minutes).",
+    request: z.object({
+      email: z.string().email().max(120),
+      code: z.string().min(1).max(12),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      const throttleKey = `unlock:${email}`;
+      if (await registerThrottleLocked(db, throttleKey)) {
+        throw new Error(UNLOCK_LOCKED_MESSAGE);
+      }
+      const fail = async (): Promise<never> => {
+        await recordRegisterAttempt(db, throttleKey, REGISTER_MAX_PER_EMAIL);
+        throw new Error(UNLOCK_FAILED_MESSAGE);
+      };
+      const codeRows = await db.select().from(schema.unlockCodes)
+        .where(eq(schema.unlockCodes.email, email)).limit(1);
+      const row = codeRows[0];
+      if (!row || row.expiresAt.getTime() <= now()) return fail();
+      const givenHash = await sha256Hex(args.code.trim());
+      if (!codeMatches(givenHash, row.codeHash)) return fail();
+      /* Success: the code is consumed and both lockouts for this
+         email end now. The unlock throttle row goes too — it only
+         ever counted failures. */
+      await db.delete(schema.unlockCodes).where(eq(schema.unlockCodes.email, email));
+      await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, email));
+      await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, email));
+      await db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, throttleKey));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   getVisionSettings: defineAction({
-    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan, and whether the caller is the app owner (only the owner sees the save/remove form). The key itself is stored server-side and is never returned — only this boolean ever reaches the client.",
+    privileged: SECRET_PRIVILEGED,
+    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan, whether the caller is the app owner (only the owner sees the save/remove form), and whether the stored key is actually encrypted at rest (audit M2 — true only when the stored value is ciphertext, not merely when the server has a VESH_SETTINGS_KEY; false is surfaced honestly in Profile, never hidden). The key itself is stored server-side and is never returned — only these booleans ever reach the client.",
     request: z.object({ ...authFields }),
-    response: z.object({ configured: z.boolean(), provider: z.string(), isOwner: z.boolean() }),
+    response: z.object({ configured: z.boolean(), provider: z.string(), isOwner: z.boolean(), secretsEncrypted: z.boolean() }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
-      const key = await getSetting(db, GEMINI_KEY_SETTING);
+      /* Per-secret status (audit M2 follow-up): read BEFORE
+         getSecretSetting, whose read migrates a plaintext value
+         to ciphertext in place. */
+      const keyEncrypted = await isSecretEncrypted(db, GEMINI_KEY_SETTING);
+      const key = await getSecretSetting(ctx, db, GEMINI_KEY_SETTING);
       return {
         configured: Boolean(key), provider: "Google Gemini vision",
         isOwner: await isOwner(db, userId),
+        secretsEncrypted: keyEncrypted,
       };
     },
   }),
 
   saveVisionKey: defineAction({
-    description: "AI Scan settings (owner-only, password re-confirmed, audit-logged): saves the app's Google Gemini API key server-side (app_settings) after verifying it against Google's API — a rejected key is not stored. The key is never returned by any action and never enters the client bundle.",
+    privileged: SECRET_PRIVILEGED,
+    description: "AI Scan settings (owner-only, password re-confirmed, audit-logged): saves the app's Google Gemini API key server-side (app_settings) after verifying it against Google's API — a rejected key is not stored. The key is never returned by any action and never enters the client bundle. The save fails closed (audit M2 follow-up): if the encryption service is unavailable while a key is configured, nothing is saved; if no encryption key is configured at all, the key is stored as plain text and the response says so (storedUnencrypted:true).",
     request: z.object({ ...authFields, password: z.string().min(1).max(200), apiKey: z.string().min(20).max(200) }),
-    response: z.object({ ok: z.literal(true), configured: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: true; configured: boolean }> {
+    response: z.object({ ok: z.literal(true), configured: z.boolean(), storedUnencrypted: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; configured: boolean; storedUnencrypted: boolean }> {
       const owner = await requireOwner(ctx, args);
       const db = ctx.db<typeof schema>();
       const apiKey = args.apiKey.trim();
@@ -3457,10 +3859,10 @@ export const Actions = {
       if (status !== 200) {
         throw new Error("Google rejected that key — check you copied the whole Gemini API key and try again. Nothing was saved.");
       }
-      await setSetting(db, GEMINI_KEY_SETTING, apiKey);
+      const outcome = await setSecretSetting(ctx, db, GEMINI_KEY_SETTING, apiKey);
       await logConfigChange(db, owner, "Saved the Gemini API key (AI scan)");
       ctx.invalidateQueries();
-      return { ok: true, configured: true };
+      return { ok: true, configured: true, storedUnencrypted: outcome.storedUnencrypted };
     },
   }),
 
@@ -3599,15 +4001,37 @@ export const Actions = {
   }),
 
   getProfile: defineAction({
-    description: "Returns the signed-in user's profile by id.",
+    description: "Returns the signed-in user's profile by id, including their style notes (used by the Profile correction form).",
     request: z.object({ ...authFields }),
-    response: z.object({ profile: profileSchema.nullable() }),
+    response: z.object({ profile: profileSchema.nullable(), styleNotes: z.string() }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
       const p = rows[0];
-      return { profile: p ? profileOut(p) : null };
+      return { profile: p ? profileOut(p) : null, styleNotes: p?.styleNotes ?? "" };
+    },
+  }),
+
+  updateProfile: defineAction({
+    description: "Profile correction (audit M6): updates the signed-in user's own display name and style notes — the DPDP correction right, in-app. Email is the account identity and sign-in handle, so it is not editable here; the password has its own changePassword flow.",
+    request: z.object({
+      ...authFields,
+      name: z.string().trim().min(1, "Your name can't be empty.").max(80),
+      styleNotes: z.string().trim().max(1000).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), profile: profileSchema, styleNotes: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; profile: z.infer<typeof profileSchema>; styleNotes: string }> {
+      const userId = await requireAuth(ctx, args);
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.profiles)
+        .set({ name: args.name, styleNotes: args.styleNotes })
+        .where(eq(schema.profiles.id, userId));
+      const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
+      const p = rows[0];
+      if (!p) throw new Error("Profile not found.");
+      ctx.invalidateQueries();
+      return { ok: true, profile: profileOut(p), styleNotes: p.styleNotes };
     },
   }),
 
@@ -3622,11 +4046,11 @@ export const Actions = {
   }),
 
   addItem: defineAction({
-    description: "Adds a clothing item to the user's wardrobe. Per-account quota (audit H8): a wardrobe holds at most 500 pieces — at the cap the add is refused with a clear message rather than growing the table without bound.",
+    description: "Adds a clothing item to the user's wardrobe. Per-account quota (audit H8): a wardrobe holds at most 500 pieces — at the cap the add is refused with a clear message rather than growing the table without bound. Product links (audit M5) must be http(s) URLs; anything else is refused by the schema.",
     request: z.object({
       ...authFields,
       brand: z.string().max(60).default(""),
-      productUrl: z.string().max(600).nullable().default(null),
+      productUrl: productUrlArg.nullable().default(null),
       retailer: z.string().max(60).default(""),
       name: z.string().min(1).max(90),
       category: z.string().min(1).max(40),
@@ -3660,7 +4084,7 @@ export const Actions = {
       }
       const photoBlobKey = args.photo ? await storePhoto(ctx, userId, args.photo) : null;
       const rows = await db.insert(schema.wardrobeItems).values({
-        userId: userId, brand: args.brand, productUrl: args.productUrl, retailer: args.retailer,
+        userId: userId, brand: args.brand, productUrl: args.productUrl?.trim() ? args.productUrl.trim() : null, retailer: args.retailer,
         name: args.name, category: args.category, slot: args.slot,
         color: args.color, colorHex: args.colorHex, pattern: args.pattern, material: args.material,
         style: args.style, fit: args.fit, occasions: JSON.stringify(args.occasions),
@@ -3678,10 +4102,13 @@ export const Actions = {
   }),
 
   updateItem: defineAction({
-    description: "Edits a wardrobe item — name, category, colour, pattern, material, style, season, price, or favorite flag — so a wrong scan can be fully corrected.",
+    description: "Edits a wardrobe item — name, brand, retailer, product link, category, colour, pattern, material, style, season, price, or favorite flag — so a wrong scan can be fully corrected. Product links (audit M5) must be http(s) URLs; null or empty clears the link.",
     request: z.object({
       ...authFields,
       itemId: z.number().int().positive(),
+      brand: z.string().max(60).optional(),
+      retailer: z.string().max(60).optional(),
+      productUrl: productUrlArg.nullable().optional(),
       name: z.string().min(1).max(90).optional(),
       category: z.string().min(1).max(40).optional(),
       slot: z.string().min(1).max(20).optional(),
@@ -3707,6 +4134,9 @@ export const Actions = {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const patch: Partial<typeof schema.wardrobeItems.$inferInsert> = {};
+      if (args.brand !== undefined) patch.brand = args.brand;
+      if (args.retailer !== undefined) patch.retailer = args.retailer;
+      if (args.productUrl !== undefined) patch.productUrl = args.productUrl?.trim() ? args.productUrl.trim() : null;
       if (args.name !== undefined) patch.name = args.name;
       if (args.category !== undefined) patch.category = args.category;
       if (args.slot !== undefined) patch.slot = args.slot;
@@ -3762,25 +4192,37 @@ export const Actions = {
   }),
 
   wearOutfit: defineAction({
-    description: "Marks outfit pieces as worn today, updating wear counts, last-worn dates, and the learning loop.",
+    description: "Marks outfit pieces as worn today, updating wear counts, last-worn dates, and the learning loop. Same-day dedup (audit M4): a piece already counted as worn today is not counted again — its counts stay exactly as they were and the response says so.",
     request: z.object({ ...authFields, itemIds: z.array(z.number().int().positive()).min(1).max(8) }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
+    response: z.object({ ok: z.literal(true), counted: z.number(), alreadyWornToday: z.array(z.string()), message: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; counted: number; alreadyWornToday: string[]; message: string }> {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.wardrobeItems)
         .where(eq(schema.wardrobeItems.userId, userId));
+      let counted = 0;
+      const alreadyWornToday: string[] = [];
       for (const r of rows) {
-        if (args.itemIds.includes(r.id)) {
-          await db.update(schema.wardrobeItems)
-            .set({ wornCount: r.wornCount + 1, wearsSinceWash: r.wearsSinceWash + 1, lastWornAt: new Date() })
-            .where(eq(schema.wardrobeItems.id, r.id));
-        }
+        if (!args.itemIds.includes(r.id)) continue;
+        if (wornAlreadyToday(r.lastWornAt)) { alreadyWornToday.push(r.name); continue; }
+        counted += 1;
+        await db.update(schema.wardrobeItems)
+          .set({ wornCount: r.wornCount + 1, wearsSinceWash: r.wearsSinceWash + 1, lastWornAt: new Date() })
+          .where(eq(schema.wardrobeItems.id, r.id));
       }
-      await db.insert(schema.feedback).values({ userId: userId, kind: "worn", detail: `Wore ${args.itemIds.length} pieces` });
-      await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
+      if (counted > 0) {
+        await db.insert(schema.feedback).values({ userId: userId, kind: "worn", detail: `Wore ${counted} piece${counted === 1 ? "" : "s"}` });
+        await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return {
+        ok: true, counted, alreadyWornToday,
+        message: counted === 0
+          ? "Already counted today — a piece's wear counts once a day, however many times it's logged. Wear it again tomorrow and it counts again."
+          : alreadyWornToday.length > 0
+            ? `Counted ${counted} new piece${counted === 1 ? "" : "s"} — ${alreadyWornToday.join(", ")} ${alreadyWornToday.length === 1 ? "was" : "were"} already counted today, so ${alreadyWornToday.length === 1 ? "its count hasn't" : "their counts haven't"} changed.`
+            : `Wore ${counted} piece${counted === 1 ? "" : "s"} today.`,
+      };
     },
   }),
 
@@ -3944,6 +4386,7 @@ export const Actions = {
   }),
 
   analyzeClothing: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Clothing scan. With a Gemini API key configured (Profile → AI Scan settings) and a photo supplied, the photo goes to Google Gemini vision and the result is its real reading of the garment (source \"vision\"). Otherwise this is the starting-guess scan: category/colour/pattern/material/style/season suggested from the filename or a chosen sample (source \"guess\"). Either way the result is a draft the user reviews and edits before adding — no confidence score is claimed. Vision calls are capped per account (audit H7): 20 per day shared with Snap & Style, with a 15-second cooldown between calls — hitting the cap or the cooldown returns the starting guess with the reason stated in providerNote, and no Gemini call is made.",
     request: z.object({
       ...authFields,
@@ -4001,7 +4444,7 @@ export const Actions = {
       let providerNote = "Starting guess — the photo was not read by a vision model. Add a Gemini API key in Profile → AI Scan to turn on real photo detection.";
       if (args.photo) {
         const db = ctx.db<typeof schema>();
-        const apiKey = await getSetting(db, GEMINI_KEY_SETTING);
+        const apiKey = await getSecretSetting(ctx, db, GEMINI_KEY_SETTING);
         if (apiKey) {
           let decoded: { bytes: Uint8Array; contentType: string } | null = null;
           try {
@@ -4504,6 +4947,7 @@ export const Actions = {
   }),
 
   analyzeOutfitPhoto: defineAction({
+    privileged: SECRET_PRIVILEGED,
     description: "Snap & Style (analyzeOutfit): scores an outfit and returns clickable improvement suggestions anchored on pieces the user actually owns. When the user uploads a photo AND a Gemini key is configured, the photo itself is sent to Gemini vision and the score reads the photographed outfit (source \"vision\", audit H5) — drawing on the same per-account daily vision budget as the clothing scan. With no photo, no key, or a failed vision call, the score is the sample/style score for a look assembled from the user's wardrobe (source \"sample\") and providerNote says so plainly — the result never claims the photo was analysed when it wasn't.",
     request: z.object({
       ...authFields,
@@ -4563,7 +5007,7 @@ export const Actions = {
       let steps = ["Assembling a look from your wardrobe", "Scoring colour, fit & occasion", "Finding upgrades you already own"];
       if (args.photo) {
         const db = ctx.db<typeof schema>();
-        const apiKey = await getSetting(db, GEMINI_KEY_SETTING);
+        const apiKey = await getSecretSetting(ctx, db, GEMINI_KEY_SETTING);
         if (apiKey) {
           let decoded: { bytes: Uint8Array; contentType: string } | null = null;
           try {
@@ -4990,7 +5434,7 @@ export const Actions = {
   /* ---------------- Unique features (Repeat Radar et al.) ----------- */
 
   logWear: defineAction({
-    description: "Repeat Radar: logs an outfit as worn today with its social context (occasion, audience, location), bumps the pieces' wear counts, and reports whether that audience has already seen this look.",
+    description: "Repeat Radar: logs an outfit as worn today with its social context (occasion, audience, location), bumps the pieces' wear counts, and reports whether that audience has already seen this look. Same-day dedup (audit M4): a piece already counted as worn today keeps its counts — the wear log row is still recorded (the social context is real), but wornCount / wearsSinceWash do not move twice in one day.",
     request: z.object({
       ...authFields,
       itemIds: z.array(z.number().int().positive()).min(1).max(8),
@@ -5029,12 +5473,17 @@ export const Actions = {
         wornAt: new Date(),
       });
       const rows = await db.select().from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
+      let countedNow = 0;
       for (const r of rows) {
-        if (args.itemIds.includes(r.id)) {
-          await db.update(schema.wardrobeItems)
-            .set({ wornCount: r.wornCount + 1, wearsSinceWash: r.wearsSinceWash + 1, lastWornAt: new Date() })
-            .where(eq(schema.wardrobeItems.id, r.id));
-        }
+        if (!args.itemIds.includes(r.id)) continue;
+        if (wornAlreadyToday(r.lastWornAt)) continue;
+        countedNow += 1;
+        await db.update(schema.wardrobeItems)
+          .set({ wornCount: r.wornCount + 1, wearsSinceWash: r.wearsSinceWash + 1, lastWornAt: new Date() })
+          .where(eq(schema.wardrobeItems.id, r.id));
+      }
+      if (countedNow === 0) {
+        repeat.message = "Already counted today — these pieces were already logged as worn today, so their wear counts haven't moved. The radar has still noted the look and who saw it.";
       }
       await db.insert(schema.feedback).values({
         userId: userId, kind: "worn",
@@ -5990,7 +6439,7 @@ export const Actions = {
   }),
 
   logResistedPurchase: defineAction({
-    description: "No-Buy Challenge: logs a purchase the user was tempted by and resisted during the active challenge — its price joins the challenge's real ₹ saved total.",
+    description: "No-Buy Challenge: logs a purchase the user was tempted by and resisted during the active challenge — its price joins the challenge's real ₹ saved total. Anti-inflation cap (audit M4): the same item (label, case-insensitive) counts at most once per day per challenge, so the saved total can't be pumped by re-logging one temptation.",
     request: z.object({
       ...authFields,
       label: z.string().trim().min(1).max(80),
@@ -6006,16 +6455,28 @@ export const Actions = {
       const active = rows.find((r) => r.status === "active"
         && Math.floor((now() - r.startedAt.getTime()) / DAY) < r.targetDays);
       if (!active) throw new Error("No No-Buy Challenge is running — start one and this temptation log opens up.");
-      await db.insert(schema.resistedPurchases).values({
-        userId: userId, challengeId: active.id, label: args.label.trim(), price: args.price,
-      });
+      const label = args.label.trim();
       const mine = await db.select().from(schema.resistedPurchases)
         .where(eq(schema.resistedPurchases.challengeId, active.id));
-      const savedTotal = mine.reduce((a, r) => a + r.price, 0);
+      const today = new Date(now()).toISOString().slice(0, 10);
+      const alreadyToday = mine.some((r) => r.label.trim().toLowerCase() === label.toLowerCase()
+        && r.createdAt.toISOString().slice(0, 10) === today);
+      if (alreadyToday) {
+        const savedTotal = mine.reduce((a, r) => a + r.price, 0);
+        return {
+          ok: true, savedTotal, resistedCount: mine.length,
+          message: `Already logged today — "${label}" is already in today's resisted list, so it counts once. Log it again tomorrow if the temptation comes back.`,
+        };
+      }
+      await db.insert(schema.resistedPurchases).values({
+        userId: userId, challengeId: active.id, label, price: args.price,
+      });
+      const after = [...mine, { price: args.price }];
+      const savedTotal = after.reduce((a, r) => a + r.price, 0);
       ctx.invalidateQueries();
       return {
-        ok: true, savedTotal, resistedCount: mine.length,
-        message: `Resisted — ${args.label.trim()} stayed in the shop, and ${`₹${Math.round(args.price).toLocaleString("en-IN")}`} stayed in your pocket. Total saved this challenge: ${`₹${Math.round(savedTotal).toLocaleString("en-IN")}`}.`,
+        ok: true, savedTotal, resistedCount: after.length,
+        message: `Resisted — ${label} stayed in the shop, and ${`₹${Math.round(args.price).toLocaleString("en-IN")}`} stayed in your pocket. Total saved this challenge: ${`₹${Math.round(savedTotal).toLocaleString("en-IN")}`}.`,
       };
     },
   }),
@@ -6541,7 +7002,7 @@ export const Actions = {
   }),
 
   exportMyData: defineAction({
-    description: "Data control: exports the user's wardrobe metadata, saved outfits, Buy/Skip analyses, feedback signals and Style DNA as one JSON bundle for download. Uploaded wardrobe photos are included as a photos section (item name + a link to the stored photo).",
+    description: "Data control: exports everything the account holds as one JSON bundle for download — profile (including style notes), wardrobe metadata, uploaded photos (item name + a link to the stored photo), saved outfits, Buy/Skip analyses, feedback signals, wear logs, item challenges, tomorrow plans, loans, no-buy challenges, resisted purchases and runway plans (audit M3: the wear logs, challenges, tomorrow plans and style notes were previously omitted).",
     request: z.object({ ...authFields }),
     response: z.object({ bundle: z.string(), itemCount: z.number(), generatedAt: z.string() }),
     async handler(ctx, args) {
@@ -6551,6 +7012,9 @@ export const Actions = {
       const saved = await db.select().from(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
       const analyses = await db.select().from(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId));
       const fb = await db.select().from(schema.feedback).where(eq(schema.feedback.userId, userId));
+      const wearLogRows = await db.select().from(schema.wearLogs).where(eq(schema.wearLogs.userId, userId));
+      const challengeRows = await db.select().from(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId));
+      const tomorrowRows = await db.select().from(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId));
       const loanRows = await db.select().from(schema.loans).where(eq(schema.loans.userId, userId));
       const noBuyRows = await db.select().from(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId));
       const resistedRows = await db.select().from(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId));
@@ -6572,12 +7036,15 @@ export const Actions = {
       const bundle = JSON.stringify({
         exportedFrom: "Vesh",
         generatedAt,
-        profile: profileRows[0] ? { name: profileRows[0].name, email: profileRows[0].email } : null,
+        profile: profileRows[0] ? { name: profileRows[0].name, email: profileRows[0].email, styleNotes: profileRows[0].styleNotes } : null,
         wardrobe: items,
         photos,
         savedOutfits: saved.map((o) => ({ title: o.title, itemIds: o.itemIds, occasion: o.occasion, matchScore: o.matchScore, explanation: o.explanation, createdAt: o.createdAt.toISOString() })),
         buyAnalyses: analyses.map((a) => ({ productName: a.productName, price: a.price, mrp: a.mrp, verdict: a.verdict, score: a.score, verdictText: a.verdictText, createdAt: a.createdAt.toISOString() })),
         feedback: fb.map((f) => ({ kind: f.kind, detail: f.detail, createdAt: f.createdAt.toISOString() })),
+        wearLogs: wearLogRows.map((w) => ({ itemIds: w.itemIds, occasion: w.occasion, audience: w.audience, location: w.location, wornAt: w.wornAt.toISOString() })),
+        itemChallenges: challengeRows.map((c) => ({ itemId: c.itemId, startedAt: c.startedAt.toISOString(), targetDays: c.targetDays, targetWears: c.targetWears, wearsLogged: c.wearsLogged, streak: c.streak, lastWearAt: c.lastWearAt?.toISOString() ?? null, status: c.status })),
+        tomorrowPlans: tomorrowRows.map((p) => ({ planDate: p.planDate, occasion: p.occasion, weatherLabel: p.weatherLabel, itemIds: p.itemIds, note: p.note, createdAt: p.createdAt.toISOString() })),
         loans: loanRows.map((l) => ({ itemId: l.itemId, borrower: l.borrower, note: l.note, lentAt: l.lentAt.toISOString(), dueAt: l.dueAt.toISOString(), returnedAt: l.returnedAt?.toISOString() ?? null })),
         noBuyChallenges: noBuyRows.map((c) => ({ startedAt: c.startedAt.toISOString(), targetDays: c.targetDays, status: c.status, endedAt: c.endedAt?.toISOString() ?? null })),
         resistedPurchases: resistedRows.map((r) => ({ label: r.label, price: r.price, createdAt: r.createdAt.toISOString() })),
@@ -6589,12 +7056,15 @@ export const Actions = {
   }),
 
   deleteMyData: defineAction({
-    description: "Data control: permanently deletes the user's wardrobe-related data (wardrobe, stored uploaded photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans). The account profile itself is kept so the user can start fresh or re-seed the demo.",
+    description: "Data control: permanently deletes the user's wardrobe-related data (wardrobe, stored uploaded photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) and the email-keyed auth rows for the account's address (login/reset attempt counters, any live reset/verification/deletion/unlock code, and the per-email throttle and request-window rows — audit M3: these used to survive a data delete even though deleteAccount cleared them). The account profile itself is kept so the user can start fresh or re-seed the demo.",
     request: z.object({ ...authFields }),
     response: z.object({ ok: z.literal(true), deletedItems: z.number() }),
     async handler(ctx, args): Promise<{ ok: true; deletedItems: number }> {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
+      const profileRows = await db.select({ email: schema.profiles.email }).from(schema.profiles)
+        .where(eq(schema.profiles.id, userId)).limit(1);
+      const accountEmail = profileRows[0]?.email;
       const before = await db.select({ id: schema.wardrobeItems.id }).from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
       /* Stored photos are part of the user's data — they go too. */
       await deleteAllUserPhotoBlobs(ctx, userId);
@@ -6609,6 +7079,28 @@ export const Actions = {
       await db.delete(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId));
       await db.delete(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
       await db.delete(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
+      /* The email-keyed auth rows for this account's address go too
+         (audit M3): attempt counters, any live code rows, and the
+         per-email throttle / request-window rows keyed by this
+         address. The profile itself is kept, so this is hygiene,
+         not account deletion — deleteAccount does the same sweep
+         before removing the profile. */
+      if (accountEmail) {
+        await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, accountEmail));
+        await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, accountEmail));
+        await db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, accountEmail));
+        await db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, accountEmail));
+        await db.delete(schema.deleteCodes).where(eq(schema.deleteCodes.email, accountEmail));
+        await db.delete(schema.unlockCodes).where(eq(schema.unlockCodes.email, accountEmail));
+        for (const key of [
+          `reg:${accountEmail}`, `verify:${accountEmail}`, `delcode:${accountEmail}`, `unlock:${accountEmail}`,
+        ]) {
+          await db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, key));
+        }
+        for (const key of [`resetreq:${accountEmail}`, `unlockreq:${accountEmail}`]) {
+          await db.delete(schema.appSettings).where(eq(schema.appSettings.key, key));
+        }
+      }
       /* Deleting your data also signs out every other session for
          this account; the current session stays so the user lands on
          a working (empty) account rather than a dead end. */
@@ -6622,7 +7114,7 @@ export const Actions = {
   }),
 
   deleteAccount: defineAction({
-    description: "True account deletion (AUDIT issue 12; Google confirmation strengthened by audit H9): after confirmation — the account password for password accounts, or for a Google-only account (which has no password) the fresh 6-digit code emailed by requestDeleteAccountCode — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) — and reports exactly what was deleted. The shared demo account cannot be deleted this way.",
+    description: "True account deletion (AUDIT issue 12; Google confirmation strengthened by audit H9; made transactional by audit M3): after confirmation — the account password for password accounts, or for a Google-only account (which has no password) the fresh 6-digit code emailed by requestDeleteAccountCode — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans, plus the email-keyed attempt/code/throttle rows) — and reports exactly what was deleted. All database deletes run as ONE atomic batch: either every row goes or none does, so a failure can no longer leave a half-deleted account. The shared demo account cannot be deleted this way.",
     request: z.object({
       ...authFields,
       password: z.string().min(1).max(200),
@@ -6695,34 +7187,53 @@ export const Actions = {
         runwayPlans: await countOf(await db.select({ id: schema.runwayPlans.id }).from(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId))),
         sessionsEnded: await countOf(await db.select({ id: schema.sessions.id }).from(schema.sessions).where(eq(schema.sessions.userId, userId))),
       };
-      /* Photos first (blobs outlive rows if this order flips), then
-         every user-scoped table, then the email-keyed auth rows,
-         then the profile itself. */
+      /* Every database delete runs as ONE atomic batch (audit
+         M3): the batch is a single transaction, so either the
+         whole account goes or — on any failure — none of it does;
+         the old one-statement-at-a-time sequence could strand a
+         half-deleted account. The photo blobs are deleted first:
+         blob storage has no transactions, so if a blob delete
+         fails the account rows are still fully intact (only some
+         photos are gone), never the reverse. The report above was
+         counted before the batch, so it stays exact. */
       await deleteAllUserPhotoBlobs(ctx, userId);
-      await db.delete(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId));
-      await db.delete(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId));
-      await db.delete(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId));
-      await db.delete(schema.loans).where(eq(schema.loans.userId, userId));
-      await db.delete(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId));
-      await db.delete(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId));
-      await db.delete(schema.wearLogs).where(eq(schema.wearLogs.userId, userId));
-      await db.delete(schema.feedback).where(eq(schema.feedback.userId, userId));
-      await db.delete(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId));
-      await db.delete(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
-      await db.delete(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
-      await db.delete(schema.sessions).where(eq(schema.sessions.userId, userId));
-      await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, profile.email));
-      await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, profile.email));
-      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, profile.email));
-      await db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, profile.email));
-      await db.delete(schema.deleteCodes).where(eq(schema.deleteCodes.email, profile.email));
-      /* If the deleted account was the app owner, ownership is
-         released: getOwnerId then adopts the earliest remaining
-         password account the next time it is consulted. */
-      if ((await getSetting(db, OWNER_SETTING)) === String(userId)) {
-        await db.delete(schema.appSettings).where(eq(schema.appSettings.key, OWNER_SETTING));
-      }
-      await db.delete(schema.profiles).where(eq(schema.profiles.id, userId));
+      const wasOwner = (await getSetting(db, OWNER_SETTING)) === String(userId);
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId)),
+        db.delete(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId)),
+        db.delete(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId)),
+        db.delete(schema.loans).where(eq(schema.loans.userId, userId)),
+        db.delete(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId)),
+        db.delete(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId)),
+        db.delete(schema.wearLogs).where(eq(schema.wearLogs.userId, userId)),
+        db.delete(schema.feedback).where(eq(schema.feedback.userId, userId)),
+        db.delete(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId)),
+        db.delete(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId)),
+        db.delete(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId)),
+        db.delete(schema.sessions).where(eq(schema.sessions.userId, userId)),
+        db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, profile.email)),
+        db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, profile.email)),
+        db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, profile.email)),
+        db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, profile.email)),
+        db.delete(schema.deleteCodes).where(eq(schema.deleteCodes.email, profile.email)),
+        db.delete(schema.unlockCodes).where(eq(schema.unlockCodes.email, profile.email)),
+        /* The per-email throttle / request-window rows keyed by
+           this address (register, verify, delete-code and unlock
+           buckets, reset/unlock request windows). */
+        ...[`reg:${profile.email}`, `verify:${profile.email}`, `delcode:${profile.email}`, `unlock:${profile.email}`]
+          .map((key) => db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, key))),
+        ...[`resetreq:${profile.email}`, `unlockreq:${profile.email}`]
+          .map((key) => db.delete(schema.appSettings).where(eq(schema.appSettings.key, key))),
+        /* If the deleted account was the app owner, ownership is
+           released: getOwnerId then adopts the earliest remaining
+           password account the next time it is consulted. */
+        ...(wasOwner
+          ? [db.delete(schema.appSettings).where(eq(schema.appSettings.key, OWNER_SETTING))]
+          : []),
+        db.delete(schema.profiles).where(eq(schema.profiles.id, userId)),
+      ];
+      const [firstStatement, ...restStatements] = statements;
+      if (firstStatement) await db.batch([firstStatement, ...restStatements]);
       ctx.invalidateQueries();
       return { ok: true, report };
     },

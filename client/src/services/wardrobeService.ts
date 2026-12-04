@@ -76,10 +76,14 @@ export const wardrobeService = {
 
   /** markItemWorn / markOutfitWorn (§15/§16): one server call bumps
       timesWorn + lastWorn for every piece; analytics, cost-per-wear and
-      insights all re-derive from the refreshed wardrobe. */
-  async markWorn(userId: number, itemIds: number[]): Promise<void> {
-    if (itemIds.length === 0) return;
-    await api.wearOutfit({ userId, itemIds });
+      insights all re-derive from the refreshed wardrobe. Same-day
+      dedup (audit M4): the result reports how many pieces were newly
+      counted — a piece already worn today is not counted twice, and
+      the caller shows the server's message instead of a success
+      toast that would claim a count that didn't move. */
+  async markWorn(userId: number, itemIds: number[]) {
+    if (itemIds.length === 0) return null;
+    return api.wearOutfit({ userId, itemIds });
   },
 
   async toggleFavorite(userId: number, item: { id: number; favorite: boolean }): Promise<void> {

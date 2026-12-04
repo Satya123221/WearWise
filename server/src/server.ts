@@ -4,7 +4,14 @@
 // `POST /api/actions` ({ action, args } -> { data } | { error })
 // to the typed actions in `./actions`, serves uploaded wardrobe
 // photos from `data/photos/` at `/photos/*`, and runs the Drizzle
-// migrations (0001–0012) on startup.
+// migrations (0001–0017) on startup.
+//
+// This process is also the privileged host: the secret-encryption
+// handlers in `./privileged` run in-process (registered with the
+// runtime below), with access to this process's environment —
+// VESH_SETTINGS_KEY for AES-256-GCM encryption at rest (see
+// render.yaml; without it, secrets are stored as plain text and
+// Profile says so honestly).
 //
 //   bun run build   # client + server bundles
 //   bun run start   # serves on $PORT (default 3000)
@@ -18,6 +25,7 @@
 import { join, resolve, extname } from "node:path";
 import { stat } from "node:fs/promises";
 import { Actions } from "./actions";
+import { SecretHandlers } from "./privileged";
 import { createRuntime, readBlobFile, type ActionDefinition } from "./runtime";
 
 const rootDir = resolve(import.meta.dir, "../..");
@@ -28,7 +36,7 @@ const clientDir = join(rootDir, "client", "dist");
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
 
-const runtime = createRuntime({ rootDir, dataDir });
+const runtime = createRuntime({ rootDir, dataDir, privilegedHandlers: SecretHandlers });
 const { blobs } = runtime;
 
 const ACTIONS = Actions as unknown as Record<string, ActionDefinition>;

@@ -113,6 +113,13 @@
       "when": 1796288774656,
       "tag": "0016_add_delete_codes_table",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796304506680,
+      "tag": "0017_add_unlock_codes_table",
+      "breakpoints": true
     }
   ]
 }

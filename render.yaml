@@ -40,3 +40,19 @@ services:
         value: /opt/render/project/src/data
       - key: BUN_VERSION
         value: "1.4.4"
+      # Secrets encryption at rest (audit M2): the Gemini key, Google
+      # OAuth client secret and Resend key the owner saves in Profile
+      # are stored as AES-256-GCM ciphertext whenever the server has
+      # a VESH_SETTINGS_KEY. It must be a long random string of at
+      # least 32 bytes — generate one with `openssl rand -hex 32`
+      # and set it in the Render Dashboard (service → Environment);
+      # `sync: false` means the value lives only in the dashboard and
+      # is never written into this file. Without it the secrets are
+      # stored as plain text and Profile says so honestly. To rotate
+      # the key, set the new value here as VESH_SETTINGS_KEY and keep
+      # the old one as VESH_SETTINGS_KEY_PREVIOUS until every secret
+      # has been re-saved or re-read, then remove the old one.
+      - key: VESH_SETTINGS_KEY
+        sync: false
+      - key: VESH_SETTINGS_KEY_PREVIOUS
+        sync: false

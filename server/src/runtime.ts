@@ -15,6 +15,7 @@ import { mkdirSync } from "node:fs";
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { Database } from "bun:sqlite";
+import type { BatchItem } from "drizzle-orm/batch";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { z } from "zod";
@@ -35,6 +36,10 @@ export interface ActionDefinition<
   readonly request: Req;
   readonly response: Res;
   readonly description?: string;
+  /** Privileged host contracts this action may call (declared by the
+      action, enforced by the host in the hosted build; recorded here
+      for contract parity — the standalone server is its own host). */
+  readonly privileged?: readonly PrivilegedContract[];
   readonly handler: (ctx: Ctx, args: z.infer<Req>) => Promise<z.infer<Res>>;
 }
 
@@ -45,6 +50,7 @@ export function defineAction<
   request: Req;
   response: Res;
   description?: string;
+  privileged?: readonly PrivilegedContract[];
   handler: (ctx: Ctx, args: z.infer<Req>) => Promise<z.infer<Res>>;
 }): ActionDefinition<Req, Res> {
   return {
@@ -52,8 +58,52 @@ export function defineAction<
     request: spec.request,
     response: spec.response,
     description: spec.description,
+    privileged: spec.privileged,
     handler: spec.handler,
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Privileged host functions (local replacement for the SDK's          */
+/* privileged contracts). The standalone server IS the privileged     */
+/* host process, so handlers registered with createRuntime run        */
+/* in-process with access to the server's own environment (e.g.        */
+/* VESH_SETTINGS_KEY). Actions reach them through                      */
+/* ctx.executePrivileged after declaring the contracts they use —     */
+/* the same shape as the hosted build, where the host module is a     */
+/* separate process.                                                  */
+/* ------------------------------------------------------------------ */
+
+export interface PrivilegedContract<
+  Req extends z.ZodType = z.ZodType,
+  Res extends z.ZodType = z.ZodType,
+> {
+  /** Key of this contract inside its contracts object; used to find its handler. */
+  readonly __privilegedKey: string;
+  readonly request: Req;
+  readonly response: Res;
+}
+
+export function definePrivilegedContracts<
+  T extends Record<string, { request: z.ZodType; response: z.ZodType }>,
+>(specs: T): { [K in keyof T]: T[K] & { readonly __privilegedKey: K } } {
+  const out: Record<string, unknown> = {};
+  for (const [key, spec] of Object.entries(specs)) {
+    out[key] = { ...spec, __privilegedKey: key };
+  }
+  return out as { [K in keyof T]: T[K] & { readonly __privilegedKey: K } };
+}
+
+/** Handlers keyed by contract name, as registered with createRuntime. */
+export type PrivilegedHandlers = Record<
+  string,
+  (args: never) => unknown | Promise<unknown>
+>;
+
+export function definePrivilegedHandlers<
+  H extends Record<string, (args: any) => unknown | Promise<unknown>>,
+>(_contracts: Record<string, PrivilegedContract>, handlers: H): H {
+  return handlers;
 }
 
 /** The shape `server/src/actions.ts` must satisfy (same as the SDK's). */
@@ -68,11 +118,18 @@ export type ActionsModule = Record<
 /* Database                                                            */
 /* ------------------------------------------------------------------ */
 
-/** The portable Drizzle surface the actions use. */
+/** The portable Drizzle surface the actions use. `batch` is the
+    single-transaction multi-statement call deleteAccount (audit M3)
+    relies on for atomic account deletion. Drizzle's bun-sqlite
+    driver has no native batch, so the runtime provides one (see
+    createRuntime): the builders' own SQL, run synchronously inside
+    one BEGIN/COMMIT on this process's single connection. */
 export type SpaceDb<TSchema extends Record<string, unknown> = Record<string, never>> = Pick<
   BunSQLiteDatabase<TSchema>,
   "select" | "insert" | "update" | "delete" | "run" | "all" | "get"
->;
+> & {
+  batch(items: readonly BatchItem<"sqlite">[]): Promise<unknown[]>;
+};
 
 /* ------------------------------------------------------------------ */
 /* Blob storage (disk-backed, replacing the space blob store)          */
@@ -228,6 +285,15 @@ export interface Ctx {
   readonly blobs: BlobClient;
   /** Cross-client refetch signal; a no-op standalone (the client refetches itself). */
   invalidateQueries(_invalidation?: unknown): void;
+  /** Call a privileged host function (in-process standalone: the
+      handler registered with createRuntime). Throws when no handler
+      is registered, the arguments are invalid, or the call fails —
+      secret saves rely on that throw to fail closed instead of
+      storing a secret as plaintext. */
+  executePrivileged<Req extends z.ZodType, Res extends z.ZodType>(
+    contract: PrivilegedContract<Req, Res>,
+    args: z.infer<Req>,
+  ): Promise<z.infer<Res>>;
   /** Agent task spawner (Muse-hosted builds only). A standalone
       deployment has no agent, so this is absent and actions that
       need one — today only the password-reset email in
@@ -256,12 +322,16 @@ export interface Runtime {
 /**
  * Open (creating if needed) the SQLite database at
  * `<dataDir>/vesh.db` and run the Drizzle migrations in
- * `<rootDir>/drizzle` (0001–0014). Photo bytes live in
+ * `<rootDir>/drizzle` (0001–0017). Photo bytes live in
  * `<dataDir>/photos/`, keyed exactly as before.
  */
 export function createRuntime(options: {
   rootDir: string;
   dataDir?: string;
+  /** Privileged host handlers (see server/src/privileged.ts), keyed
+      by contract name. The server process is the privileged host,
+      so these run in-process with access to its environment. */
+  privilegedHandlers?: PrivilegedHandlers;
 }): Runtime {
   const rootDir = resolve(options.rootDir);
   const dataDir = options.dataDir ? resolve(options.dataDir) : join(rootDir, "data");
@@ -274,6 +344,44 @@ export function createRuntime(options: {
   migrate(db, { migrationsFolder: join(rootDir, "drizzle") });
 
   const blobs = new DiskBlobClient(photosDir);
+  const privilegedHandlers = options.privilegedHandlers ?? {};
+
+  /* `db.batch`, for the single-transaction multi-statement call
+     deleteAccount (audit M3) relies on. Drizzle's bun-sqlite driver
+     has no native batch, so this runs the builders' own SQL
+     synchronously inside one BEGIN/COMMIT on this process's single
+     connection: each builder's toSQL() gives the exact SQL +
+     driver-mapped params drizzle itself would run (getSQL() alone
+     returns an SQL object, not the runnable query — toSQL() is the
+     step that renders it), and Bun's synchronous statement runner
+     executes them with no await between statements — no other
+     request can interleave mid-transaction. Any failure rolls
+     everything back and throws, so the caller never sees a
+     half-run batch. */
+  const runBatch = (items: readonly BatchItem<"sqlite">[]): unknown[] => {
+    const results: unknown[] = [];
+    sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      for (const item of items) {
+        const built = (
+          item as unknown as { toSQL(): { sql: string; params: unknown[] } }
+        ).toSQL();
+        results.push(sqlite.query(built.sql).run(...(built.params as never[])));
+      }
+      sqlite.exec("COMMIT");
+    } catch (err) {
+      try {
+        sqlite.exec("ROLLBACK");
+      } catch {
+        /* already rolled back */
+      }
+      throw err;
+    }
+    return results;
+  };
+  const dbWithBatch = Object.assign(db, {
+    batch: async (items: readonly BatchItem<"sqlite">[]) => runBatch(items),
+  });
 
   return {
     rootDir,
@@ -288,10 +396,34 @@ export function createRuntime(options: {
         invocationId: crypto.randomUUID(),
         spaceDir: rootDir,
         db: <TSchema extends Record<string, unknown> = Record<string, never>>() =>
-          db as unknown as SpaceDb<TSchema>,
+          dbWithBatch as unknown as SpaceDb<TSchema>,
         blobs,
         invalidateQueries(): void {
           /* no-op standalone */
+        },
+        async executePrivileged(contract, args) {
+          const handler = privilegedHandlers[contract.__privilegedKey] as
+            | ((a: unknown) => unknown | Promise<unknown>)
+            | undefined;
+          if (!handler) {
+            throw new Error(
+              `No privileged handler registered for ${contract.__privilegedKey}.`,
+            );
+          }
+          const parsedArgs = contract.request.safeParse(args);
+          if (!parsedArgs.success) {
+            throw new Error(
+              `Invalid arguments for privileged call ${contract.__privilegedKey}.`,
+            );
+          }
+          const raw = await handler(parsedArgs.data);
+          const parsedRes = contract.response.safeParse(raw);
+          if (!parsedRes.success) {
+            throw new Error(
+              `Privileged call ${contract.__privilegedKey} returned an invalid response.`,
+            );
+          }
+          return parsedRes.data;
         },
       };
     },
