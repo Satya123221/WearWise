@@ -303,7 +303,10 @@ async function deletePhotoBlob(ctx: Ctx, key: string | null | undefined): Promis
 
 /* Deletes every stored photo blob belonging to one user. Called before
    any action that wipes the wardrobe wholesale (demo reset, real-
-   wardrobe upgrade, Delete My Data) so photos never outlive their rows. */
+   wardrobe upgrade) so photos never outlive their rows. The two
+   account deletes (deleteMyData, deleteAccount) delete blobs by key
+   after their batch commits instead, so a failed batch loses no
+   photos (audit M-NEW3). */
 async function deleteAllUserPhotoBlobs(ctx: Ctx, userId: number): Promise<void> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select({ photoBlobKey: schema.wardrobeItems.photoBlobKey })
@@ -2139,6 +2142,10 @@ async function recordRegisterAttempt(db: Db, key: string, maxFailures: number): 
 
 const HOUR_MS = 60 * 60_000;
 const RESET_REQ_MAX_PER_HOUR = 5;
+/* Audit M-NEW6: the resend-verification and delete-code mints get
+   the same 5-per-hour window cap as reset/unlock requests. */
+const VERIFY_REQ_MAX_PER_HOUR = 5;
+const DELETE_CODE_REQ_MAX_PER_HOUR = 5;
 const GOOGLE_AUTH_STARTS_MAX_PER_HOUR = 30;
 const VISION_DAILY_CAP = 20;
 const VISION_COOLDOWN_MS = 15_000;
@@ -2390,6 +2397,21 @@ function visionLastSub(key: string) {
   return sql`coalesce((select cast(json_extract(value, '$.last') as integer) from app_settings where key = ${key}), 0)`;
 }
 
+/* The app_settings keys holding one account's vision budget (audit
+   M-NEW3): the per-account day counter for every date (the janitor
+   only sweeps old ones, so stale dates may still be present) plus
+   the legacy cooldown stamp. Read before a delete batch so the
+   batch can drop them by exact key. The server-wide
+   visionglobal:<date> counter and the per-demo-session
+   visiondemo:<hash>:<date> rows are deliberately NOT here — the
+   first is shared by every account, the second belongs to sessions,
+   not to a user id. */
+async function visionKeysForUser(db: Db, userId: number): Promise<string[]> {
+  const rows = await db.select({ key: schema.appSettings.key }).from(schema.appSettings);
+  return rows.map((r) => r.key)
+    .filter((k) => k.startsWith(`visionday:${userId}:`) || k === `visionlast:${userId}`);
+}
+
 type VisionClaim = "ok" | "daily" | "cooldown" | "demo-session" | "global";
 
 async function claimVisionCall(
@@ -2521,7 +2543,7 @@ async function runJanitor(db: Db): Promise<void> {
       if (!Number.isFinite(stamp) || t - stamp >= 2 * DAY) {
         await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
       }
-    } else if (row.key.startsWith("resetreq:") || row.key.startsWith("unlockreq:") || row.key === "googleauth:starts") {
+    } else if (row.key.startsWith("resetreq:") || row.key.startsWith("unlockreq:") || row.key.startsWith("verifyreq:") || row.key.startsWith("delcodereq:") || row.key === "googleauth:starts") {
       try {
         const parsed = JSON.parse(row.value) as WindowCounter;
         if (typeof parsed.start !== "number" || t - parsed.start >= HOUR_MS) {
@@ -3221,7 +3243,7 @@ export const Actions = {
 
   resendVerificationCode: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "Resends the registration verification code: if an unverified password account exists for the email, mints a fresh 6-digit code (10 minutes, single-use) and emails it through the same channel as registration. The response is always the same generic success, so it never reveals whether an account exists or whether it still needs verifying. A code sent less than a minute ago is not re-sent.",
+    description: "Resends the registration verification code: if an unverified password account exists for the email, mints a fresh 6-digit code (10 minutes, single-use) and emails it through the same channel as registration. The response is always the same generic success, so it never reveals whether an account exists or whether it still needs verifying. A code sent less than a minute ago — or one still valid — is not re-sent; minting is throttled like reset requests (audit M-NEW6): at most 5 fresh codes per email per rolling hour.",
     request: z.object({ email: z.string().email().max(120) }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -3235,7 +3257,18 @@ export const Actions = {
         const codeRows = await db.select().from(schema.emailVerifications)
           .where(eq(schema.emailVerifications.email, email)).limit(1);
         const tooSoon = Boolean(codeRows[0] && now() - codeRows[0].createdAt.getTime() < 60_000);
-        if (!tooSoon) {
+        /* A live code is never re-minted (audit H2, same rule as
+           reset/unlock): the holder already has a working code, so
+           re-requesting can't kill it or spam the inbox. */
+        const liveCode = Boolean(codeRows[0] && codeRows[0].expiresAt.getTime() > now());
+        /* Mint throttle (audit M-NEW6): at most
+           VERIFY_REQ_MAX_PER_HOUR fresh codes per email per rolling
+           hour, claimed atomically — parallel requests can't mint
+           past the cap, and a refused mint spends nothing and
+           answers the same generic success. */
+        const reqKey = `verifyreq:${email}`;
+        if (!tooSoon && !liveCode
+          && (await claimWindowCount(db, reqKey, HOUR_MS, VERIFY_REQ_MAX_PER_HOUR))) {
           const code = await mintCode(db, schema.emailVerifications, email);
           const delivery = await deliverCodeEmail(ctx, db, {
             to: email, name: profile.name, code, purpose: "verify",
@@ -3462,7 +3495,7 @@ export const Actions = {
 
   requestDeleteAccountCode: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "Account deletion, step 1 for Google-only accounts (audit H9): emails a fresh 6-digit deletion-confirmation code to the account's own email address (only its SHA-256 hash is stored; 10 minutes, single-use, in its own delete_codes table so it can never double as a reset or verification code). Google-only accounts use this because they have no password to confirm with, and typing the account email — which Profile displays — was too weak. Password accounts don't need it and are told to confirm with their password instead. A code minted less than a minute ago is not re-sent.",
+    description: "Account deletion, step 1 for Google-only accounts (audit H9): emails a fresh 6-digit deletion-confirmation code to the account's own email address (only its SHA-256 hash is stored; 10 minutes, single-use, in its own delete_codes table so it can never double as a reset or verification code). Google-only accounts use this because they have no password to confirm with, and typing the account email — which Profile displays — was too weak. Password accounts don't need it and are told to confirm with their password instead. A code minted less than a minute ago — or one still valid — is not re-sent; minting is throttled like reset requests (audit M-NEW6): at most 5 fresh codes per email per rolling hour.",
     request: z.object({ ...authFields }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -3481,7 +3514,17 @@ export const Actions = {
       const existingRows = await db.select().from(schema.deleteCodes)
         .where(eq(schema.deleteCodes.email, profile.email)).limit(1);
       const tooSoon = Boolean(existingRows[0] && now() - existingRows[0].createdAt.getTime() < 60_000);
-      if (!tooSoon) {
+      /* A live code is never re-minted (audit H2, same rule as
+         reset/unlock), and minting is throttled like reset requests
+         (audit M-NEW6): at most DELETE_CODE_REQ_MAX_PER_HOUR fresh
+         codes per email per rolling hour, claimed atomically — a
+         stolen session can no longer spam the owner's inbox every
+         minute, and a refused mint answers the same generic
+         success. */
+      const liveCode = Boolean(existingRows[0] && existingRows[0].expiresAt.getTime() > now());
+      const reqKey = `delcodereq:${profile.email}`;
+      if (!tooSoon && !liveCode
+        && (await claimWindowCount(db, reqKey, HOUR_MS, DELETE_CODE_REQ_MAX_PER_HOUR))) {
         const code = await mintCode(db, schema.deleteCodes, profile.email);
         const delivery = await deliverCodeEmail(ctx, db, {
           to: profile.email, name: profile.name, code, purpose: "delete",
@@ -4652,6 +4695,18 @@ export const Actions = {
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
+      /* Ownership filter (audit M-NEW4): only the caller's own pieces
+         may be saved into an outfit — foreign ids are dropped, never
+         persisted, so a foreign id can neither leak into the outfit nor
+         inflate outfit counts if its number later collides with an own
+         item id. An outfit left with no own pieces is refused: the
+         request contract is min(1) and the app never persists an empty
+         outfit, so a clear refusal keeps that invariant. */
+      const ownIds = new Set((await loadItems(ctx, userId)).map((i) => i.id));
+      const itemIds = args.itemIds.filter((id) => ownIds.has(id));
+      if (itemIds.length === 0) {
+        throw new Error("Those pieces aren't in your wardrobe — save an outfit from your own pieces.");
+      }
       const existingCount = await db.select({ id: schema.savedOutfits.id })
         .from(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
       if (existingCount.length >= MAX_SAVED_OUTFITS) {
@@ -4668,7 +4723,7 @@ export const Actions = {
             id: (sql`null`).as("id"),
             userId: (sql`${userId}`).as("userId"),
             title: (sql`${args.title}`).as("title"),
-            itemIds: (sql`${JSON.stringify(args.itemIds)}`).as("itemIds"),
+            itemIds: (sql`${JSON.stringify(itemIds)}`).as("itemIds"),
             occasion: (sql`${args.occasion}`).as("occasion"),
             matchScore: (sql`${args.matchScore}`).as("matchScore"),
             explanation: (sql`${args.explanation}`).as("explanation"),
@@ -5829,11 +5884,23 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const items = await loadItems(ctx, userId);
       const byId = new Map(items.map((i) => [i.id, i]));
+      /* Ownership filter (audit M-NEW4): only the caller's own pieces
+         may be logged — foreign ids are dropped before the wear-log
+         insert and the count loop, so a foreign id is never credited
+         and can never inflate outfit counts if its number later
+         collides with an own item id. A wear left with no own pieces
+         is refused: the request contract is min(1) and the app never
+         persists an empty wear log, so a clear refusal keeps that
+         invariant. */
+      const itemIds = args.itemIds.filter((id) => byId.has(id));
+      if (itemIds.length === 0) {
+        throw new Error("Those pieces aren't in your wardrobe — log a wear from your own pieces.");
+      }
       const prior = await db.select().from(schema.wearLogs)
         .where(eq(schema.wearLogs.userId, userId))
         .orderBy(desc(schema.wearLogs.wornAt));
       const sameAud = prior.filter((l) => sameAudience(l.audience, args.audience));
-      const repeatLog = sameAud.find((l) => outfitsRepeat(args.itemIds, parseItemIds(l.itemIds), byId));
+      const repeatLog = sameAud.find((l) => outfitsRepeat(itemIds, parseItemIds(l.itemIds), byId));
       const daysAgo = repeatLog ? Math.floor((now() - repeatLog.wornAt.getTime()) / DAY) : null;
       const repeat = {
         isRepeat: Boolean(repeatLog),
@@ -5846,14 +5913,14 @@ export const Actions = {
             : "Logged. Add who saw it next time and Repeat Radar can warn you before a repeat.",
       };
       await db.insert(schema.wearLogs).values({
-        userId: userId, itemIds: JSON.stringify(args.itemIds),
+        userId: userId, itemIds: JSON.stringify(itemIds),
         occasion: args.occasion, audience: args.audience.trim(), location: args.location.trim(),
         wornAt: new Date(),
       });
       const rows = await db.select().from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
       let countedNow = 0;
       for (const r of rows) {
-        if (!args.itemIds.includes(r.id)) continue;
+        if (!itemIds.includes(r.id)) continue;
         if (wornAlreadyToday(r.lastWornAt)) continue;
         countedNow += 1;
         await db.update(schema.wardrobeItems)
@@ -5865,7 +5932,7 @@ export const Actions = {
       }
       await db.insert(schema.feedback).values({
         userId: userId, kind: "worn",
-        detail: `Wore ${args.itemIds.length} pieces${args.occasion ? ` for ${args.occasion}` : ""}${args.audience.trim() ? ` · seen by ${args.audience.trim()}` : ""}`,
+        detail: `Wore ${itemIds.length} pieces${args.occasion ? ` for ${args.occasion}` : ""}${args.audience.trim() ? ` · seen by ${args.audience.trim()}` : ""}`,
       });
       /* Retention (audit H8): wear history and feedback are kept
          to a generous per-account window — Repeat Radar and the
@@ -6066,7 +6133,13 @@ export const Actions = {
         .where(eq(schema.itemChallenges.id, row.id));
       const itemRow = (await db.select().from(schema.wardrobeItems)
         .where(and(eq(schema.wardrobeItems.id, row.itemId), eq(schema.wardrobeItems.userId, userId))))[0];
-      if (itemRow) {
+      /* Same-day dedup (audit M-NEW2): the challenge day above still
+         counts for progress, but the piece's wear count moves at most
+         once per UTC day — a wear via wearOutfit / logWear earlier
+         today already counted it, so this tap must not count it again.
+         The reverse order is already deduped by wearOutfit's own
+         check, so either order now counts exactly once. */
+      if (itemRow && !wornAlreadyToday(itemRow.lastWornAt)) {
         await db.update(schema.wardrobeItems)
           .set({ wornCount: itemRow.wornCount + 1, wearsSinceWash: itemRow.wearsSinceWash + 1, lastWornAt: new Date() })
           .where(eq(schema.wardrobeItems.id, itemRow.id));
@@ -7566,7 +7639,7 @@ export const Actions = {
   }),
 
   deleteMyData: defineAction({
-    description: "Data control: permanently deletes the user's wardrobe-related data (wardrobe, stored uploaded photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) and the email-keyed auth rows for the account's address (login/reset attempt counters, any live reset/verification/deletion/unlock code, and the per-email throttle and request-window rows — audit M3: these used to survive a data delete even though deleteAccount cleared them). The account profile itself is kept so the user can start fresh or re-seed the demo.",
+    description: "Data control: permanently deletes the user's wardrobe-related data (wardrobe, stored uploaded photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans) and the email-keyed auth rows for the account's address (login/reset attempt counters, any live reset/verification/deletion/unlock code, and the per-email throttle and request-window rows — audit M3: these used to survive a data delete even though deleteAccount cleared them). All database deletes run as ONE atomic batch, and the account's vision-budget rows go with it (audit M-NEW3). The account profile itself is kept so the user can start fresh or re-seed the demo.",
     request: z.object({ ...authFields }),
     response: z.object({ ok: z.literal(true), deletedItems: z.number() }),
     async handler(ctx, args): Promise<{ ok: true; deletedItems: number }> {
@@ -7575,56 +7648,73 @@ export const Actions = {
       const profileRows = await db.select({ email: schema.profiles.email }).from(schema.profiles)
         .where(eq(schema.profiles.id, userId)).limit(1);
       const accountEmail = profileRows[0]?.email;
-      const before = await db.select({ id: schema.wardrobeItems.id }).from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
-      /* Stored photos are part of the user's data — they go too. */
-      await deleteAllUserPhotoBlobs(ctx, userId);
-      await db.delete(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId));
-      await db.delete(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId));
-      await db.delete(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId));
-      await db.delete(schema.loans).where(eq(schema.loans.userId, userId));
-      await db.delete(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId));
-      await db.delete(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId));
-      await db.delete(schema.wearLogs).where(eq(schema.wearLogs.userId, userId));
-      await db.delete(schema.feedback).where(eq(schema.feedback.userId, userId));
-      await db.delete(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId));
-      await db.delete(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId));
-      await db.delete(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
-      /* The email-keyed auth rows for this account's address go too
+      const before = await db.select({ id: schema.wardrobeItems.id, photoBlobKey: schema.wardrobeItems.photoBlobKey })
+        .from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
+      /* The account's vision-budget rows go with its data (audit
+         M-NEW3) — collected before the batch, like the report
+         counts in deleteAccount. */
+      const visionKeys = await visionKeysForUser(db, userId);
+      /* Deleting your data also signs out every other session for
+         this account; the current session stays so the user lands on
+         a working (empty) account rather than a dead end. */
+      const currentTokenHash = await sha256Hex(args.sessionToken ?? "");
+      /* Every database delete runs as ONE atomic batch (audit
+         M-NEW3, same as deleteAccount's M3 fix): the batch is a
+         single transaction, so either the whole data set goes or —
+         on any failure — none of it does; the old one-statement-
+         at-a-time sequence could strand a half-deleted account.
+         The email-keyed auth rows for this account's address go too
          (audit M3): attempt counters, any live code rows, and the
          per-email throttle / request-window rows keyed by this
          address. The profile itself is kept, so this is hygiene,
          not account deletion — deleteAccount does the same sweep
          before removing the profile. */
-      if (accountEmail) {
-        await db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, accountEmail));
-        await db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, accountEmail));
-        await db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, accountEmail));
-        await db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, accountEmail));
-        await db.delete(schema.deleteCodes).where(eq(schema.deleteCodes.email, accountEmail));
-        await db.delete(schema.unlockCodes).where(eq(schema.unlockCodes.email, accountEmail));
-        for (const key of [
-          `reg:${accountEmail}`, `verify:${accountEmail}`, `delcode:${accountEmail}`, `unlock:${accountEmail}`,
-        ]) {
-          await db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, key));
-        }
-        for (const key of [`resetreq:${accountEmail}`, `unlockreq:${accountEmail}`]) {
-          await db.delete(schema.appSettings).where(eq(schema.appSettings.key, key));
-        }
-      }
-      /* Deleting your data also signs out every other session for
-         this account; the current session stays so the user lands on
-         a working (empty) account rather than a dead end. */
-      await db.delete(schema.sessions).where(and(
-        eq(schema.sessions.userId, userId),
-        ne(schema.sessions.tokenHash, await sha256Hex(args.sessionToken ?? "")),
-      ));
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId)),
+        db.delete(schema.resistedPurchases).where(eq(schema.resistedPurchases.userId, userId)),
+        db.delete(schema.noBuyChallenges).where(eq(schema.noBuyChallenges.userId, userId)),
+        db.delete(schema.loans).where(eq(schema.loans.userId, userId)),
+        db.delete(schema.tomorrowPlans).where(eq(schema.tomorrowPlans.userId, userId)),
+        db.delete(schema.itemChallenges).where(eq(schema.itemChallenges.userId, userId)),
+        db.delete(schema.wearLogs).where(eq(schema.wearLogs.userId, userId)),
+        db.delete(schema.feedback).where(eq(schema.feedback.userId, userId)),
+        db.delete(schema.buyAnalyses).where(eq(schema.buyAnalyses.userId, userId)),
+        db.delete(schema.savedOutfits).where(eq(schema.savedOutfits.userId, userId)),
+        db.delete(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId)),
+        ...(accountEmail ? [
+          db.delete(schema.loginAttempts).where(eq(schema.loginAttempts.email, accountEmail)),
+          db.delete(schema.resetAttempts).where(eq(schema.resetAttempts.email, accountEmail)),
+          db.delete(schema.passwordResets).where(eq(schema.passwordResets.email, accountEmail)),
+          db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, accountEmail)),
+          db.delete(schema.deleteCodes).where(eq(schema.deleteCodes.email, accountEmail)),
+          db.delete(schema.unlockCodes).where(eq(schema.unlockCodes.email, accountEmail)),
+          ...[`reg:${accountEmail}`, `verify:${accountEmail}`, `delcode:${accountEmail}`, `unlock:${accountEmail}`]
+            .map((key) => db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, key))),
+          ...[`resetreq:${accountEmail}`, `unlockreq:${accountEmail}`, `verifyreq:${accountEmail}`, `delcodereq:${accountEmail}`]
+            .map((key) => db.delete(schema.appSettings).where(eq(schema.appSettings.key, key))),
+        ] : []),
+        ...visionKeys.map((key) => db.delete(schema.appSettings).where(eq(schema.appSettings.key, key))),
+        db.delete(schema.sessions).where(and(
+          eq(schema.sessions.userId, userId),
+          ne(schema.sessions.tokenHash, currentTokenHash),
+        )),
+      ];
+      const [firstStatement, ...restStatements] = statements;
+      if (firstStatement) await db.batch([firstStatement, ...restStatements]);
+      /* Stored photos are part of the user's data — they go too,
+         but only AFTER the batch commits (audit M-NEW3): blob
+         storage has no transactions, and the keys were captured
+         above in `before`, so a failed batch leaves photos and
+         rows together (nothing is lost), while a blob delete that
+         fails after the commit only orphans an unreferenced blob. */
+      for (const r of before) await deletePhotoBlob(ctx, r.photoBlobKey);
       ctx.invalidateQueries();
       return { ok: true, deletedItems: before.length };
     },
   }),
 
   deleteAccount: defineAction({
-    description: "True account deletion (AUDIT issue 12; Google confirmation strengthened by audit H9; made transactional by audit M3): after confirmation — the account password for password accounts, or for a Google-only account (which has no password) the fresh 6-digit code emailed by requestDeleteAccountCode — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans, plus the email-keyed attempt/code/throttle rows) — and reports exactly what was deleted. All database deletes run as ONE atomic batch: either every row goes or none does, so a failure can no longer leave a half-deleted account. The shared demo account cannot be deleted this way.",
+    description: "True account deletion (AUDIT issue 12; Google confirmation strengthened by audit H9; made transactional by audit M3): after confirmation — the account password for password accounts, or for a Google-only account (which has no password) the fresh 6-digit code emailed by requestDeleteAccountCode — permanently deletes the account — profile, every server session, and ALL of its data (wardrobe items and their stored photos, saved outfits, analyses, feedback, wear logs, challenges, tomorrow plans, loans, no-buy challenges, resisted purchases, runway plans, plus the email-keyed attempt/code/throttle rows and the account's vision-budget rows) — and reports exactly what was deleted. All database deletes run as ONE atomic batch: either every row goes or none does, so a failure can no longer leave a half-deleted account. Stored photos are deleted after the batch commits, from the keys captured before it (audit M-NEW3). The shared demo account cannot be deleted this way.",
     request: z.object({
       ...authFields,
       password: z.string().min(1).max(200),
@@ -7701,12 +7791,15 @@ export const Actions = {
          M3): the batch is a single transaction, so either the
          whole account goes or — on any failure — none of it does;
          the old one-statement-at-a-time sequence could strand a
-         half-deleted account. The photo blobs are deleted first:
-         blob storage has no transactions, so if a blob delete
-         fails the account rows are still fully intact (only some
-         photos are gone), never the reverse. The report above was
-         counted before the batch, so it stays exact. */
-      await deleteAllUserPhotoBlobs(ctx, userId);
+         half-deleted account. The photo blobs are deleted AFTER
+         the batch commits (audit M-NEW3): blob storage has no
+         transactions, and the keys were captured above in
+         itemRows, so a failed batch leaves photos and rows
+         together (nothing is lost), while a blob delete that
+         fails after the commit only orphans an unreferenced blob.
+         The report above was counted before the batch, so it
+         stays exact. */
+      const visionKeys = await visionKeysForUser(db, userId);
       const wasOwner = (await getSetting(db, OWNER_SETTING)) === String(userId);
       const statements: BatchItem<"sqlite">[] = [
         db.delete(schema.runwayPlans).where(eq(schema.runwayPlans.userId, userId)),
@@ -7732,8 +7825,11 @@ export const Actions = {
            buckets, reset/unlock request windows). */
         ...[`reg:${profile.email}`, `verify:${profile.email}`, `delcode:${profile.email}`, `unlock:${profile.email}`]
           .map((key) => db.delete(schema.registerAttempts).where(eq(schema.registerAttempts.key, key))),
-        ...[`resetreq:${profile.email}`, `unlockreq:${profile.email}`]
+        ...[`resetreq:${profile.email}`, `unlockreq:${profile.email}`, `verifyreq:${profile.email}`, `delcodereq:${profile.email}`]
           .map((key) => db.delete(schema.appSettings).where(eq(schema.appSettings.key, key))),
+        /* The account's vision-budget rows (audit M-NEW3), by
+           exact key — collected above, before the batch. */
+        ...visionKeys.map((key) => db.delete(schema.appSettings).where(eq(schema.appSettings.key, key))),
         /* If the deleted account was the app owner, ownership is
            released: getOwnerId then adopts the earliest remaining
            password account the next time it is consulted. */
@@ -7744,6 +7840,11 @@ export const Actions = {
       ];
       const [firstStatement, ...restStatements] = statements;
       if (firstStatement) await db.batch([firstStatement, ...restStatements]);
+      /* Blobs go after the commit (audit M-NEW3): the keys came
+         from itemRows above, so the rows being gone doesn't
+         matter — a failed batch never reaches this line, so photos
+         and rows are never half-gone. */
+      for (const r of itemRows) await deletePhotoBlob(ctx, r.photoBlobKey);
       ctx.invalidateQueries();
       return { ok: true, report };
     },
