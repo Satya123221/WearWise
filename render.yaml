@@ -4,40 +4,40 @@
 # (Rename the repo to Vesh in GitHub Settings once the rename lands.)
 # Render Dashboard -> New -> Blueprint -> pick the repo -> Apply.
 #
-# What this creates (about $7.25/month):
-#   - One web service, Node native runtime, Starter plan ($7/mo, always on).
-#     It runs Bun commands (bun is preinstalled in Render's native
-#     runtimes; BUN_VERSION pins it) — `runtime: bun` is NOT a valid
-#     Blueprint value, Render only accepts node/python/ruby/go/elixir/rust.
-#     Render's free tier cannot be used: it sleeps after 15 min and cannot
-#     attach a persistent disk, so accounts and uploaded photos would be lost.
-#   - One 1 GB persistent disk ($0.25/GB-month) mounted at
-#     /opt/render/project/src/data. Only data under the mount path survives
-#     deploys and restarts; the rest of the filesystem is ephemeral.
-#     VESH_DATA_DIR points the SQLite DB + uploaded photos at the disk.
-#   - Free managed TLS; add vesh.in as a custom domain after deploy.
+# What this creates ($0/month — Free plan):
+#   - One web service, Node native runtime, Free plan. It runs Bun
+#     commands (bun is preinstalled in Render's native runtimes;
+#     BUN_VERSION pins it) — `runtime: bun` is NOT a valid Blueprint
+#     value, Render only accepts node/python/ruby/go/elixir/rust.
+#   - Free-plan trade-offs, stated plainly: the service sleeps after
+#     15 minutes of inactivity (first request after a sleep takes
+#     ~a minute to wake) and there is NO persistent disk, so the
+#     SQLite database and uploaded photos live on the ephemeral
+#     filesystem and are LOST on every restart, redeploy or sleep
+#     wake cycle. Accounts, wardrobes and photos do not survive.
+#     To keep data, upgrade the plan to Starter ($7/mo) and add a
+#     1 GB disk ($0.25/mo) mounted at /opt/render/project/src/data
+#     with VESH_DATA_DIR pointing at it (that was the previous
+#     Blueprint, before the 2026-12-05 switch to Free).
+#   - Free managed TLS; add a custom domain after deploy.
 #
 # The server binds 0.0.0.0:$PORT (PORT is injected by Render) and exposes
-# GET /healthz, which Render uses as the health check.
+# GET /healthz, which Render uses as the health check. With no
+# VESH_DATA_DIR set, the server stores its database and photos under
+# `<repo>/data` (created on boot if missing).
 
 services:
   - type: web
     name: vesh
     runtime: node
     region: singapore
-    plan: starter
+    plan: free
     buildCommand: bun install && bun run build
     startCommand: bun run start
     healthCheckPath: /healthz
-    disk:
-      name: vesh-data
-      mountPath: /opt/render/project/src/data
-      sizeGB: 1
     envVars:
       - key: HOST
         value: "0.0.0.0"
-      - key: VESH_DATA_DIR
-        value: /opt/render/project/src/data
       - key: BUN_VERSION
         value: "1.4.4"
       # Secrets encryption at rest (audit M2): the Gemini key, Google
