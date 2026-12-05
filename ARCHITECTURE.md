@@ -511,7 +511,17 @@ per-feature data plan and the sandbox verification of this wave.
     vision calls per account per UTC day (`visionday:<userId>:<date>`
     counter) with a 15-second cooldown between calls
     (`visionlast:<userId>`). The demo account is capped like any
-    other. A call is counted just before it is made — it is the
+    other. H-NEW4 (2026-12-05) adds two bounds claimed in the same
+    atomic statement as the per-account counter, so a refused call
+    consumes no budget anywhere: a server-wide 200 calls/day
+    (`visionglobal:<date>`, 10x one account's cap, shown with
+    today's use in Profile → AI Scan Settings via
+    `getVisionSettings`), and a 5-calls/day sub-budget per demo
+    session (`visiondemo:<sessionTokenHash>:<date>`, keyed by the
+    session-token SHA-256 hash, never the token) so one demo
+    sign-in can't starve the shared demo pool — at least four
+    distinct demo sessions can each scan a few photos before the
+    pool itself binds. A call is counted just before it is made — it is the
     call itself that spends quota. At the cap (or inside the
     cooldown) no Gemini call is made: the scan returns its starting
     guess and Snap & Style its sample/style score, each with the

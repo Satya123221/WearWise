@@ -366,7 +366,16 @@ export function createRuntime(options: {
         const built = (
           item as unknown as { toSQL(): { sql: string; params: unknown[] } }
         ).toSQL();
-        results.push(sqlite.query(built.sql).run(...(built.params as never[])));
+        /* .all(), not .run(): the atomic claim code (audit H-NEW3)
+           reads INSERT ... RETURNING rows to decide claimed vs
+           refused, exactly as libsql's batch returns them on the
+           hosted build. .run() returns only { changes,
+           lastInsertRowid } — no rows — so every claim read as
+           refused while the write still landed (addItem inserted
+           then reported the quota error; claimVisionCall threw a
+           spurious partial-claim error). For statements without
+           RETURNING, .all() returns [] and the callers ignore it. */
+        results.push(sqlite.query(built.sql).all(...(built.params as never[])));
       }
       sqlite.exec("COMMIT");
     } catch (err) {

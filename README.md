@@ -203,8 +203,11 @@ derived from the wardrobe rows, never stored as frozen counters.
   18+ confirmation, and new accounts must enter an emailed
   6-digit verification code (same channel as password reset)
   before they can sign in; duplicate emails and unverified logins
-  get generic responses, and registration is rate-limited. See
-  **ARCHITECTURE.md** and **DATA-PLAN.md** for the full design
+  get generic responses, and registration is rate-limited. Re-
+  registering an unverified email only refreshes its verification
+  code — the stored password is never overwritten, so knowing an
+  unverified email can't set the account's password (audit
+  H-NEW1, 2026-12-03). See **ARCHITECTURE.md** and **DATA-PLAN.md** for the full design
   and the sandbox verification record, including the named limits
   (emailed-code delivery itself needs a real inbox / verified
   domain to observe).
@@ -270,11 +273,23 @@ derived from the wardrobe rows, never stored as frozen counters.
   environment variable: the cryptography runs in a privileged
   host module, so the env key never enters the action worker or
   the database; keys saved earlier keep working (plaintext values
-  are read as-is and re-stored encrypted on first read). With no
-  env key set, storage stays plaintext — the pre-fix behaviour —
-  and Profile shows the owner an honest "secrets are stored
-  unencrypted — set VESH_SETTINGS_KEY" warning instead of
-  pretending otherwise. **Account deletion is now one atomic
+  are read as-is and re-stored encrypted on first read). The key
+  itself must be a long random string of at least 32 bytes (e.g.
+  `openssl rand -hex 32`) — never a password or short phrase.
+  Saves fail closed: if the encryption service is unavailable
+  while a key is configured, the save is refused and nothing is
+  stored; a save only lands as plain text when the server
+  positively has no key configured, and then the response and
+  Profile say so plainly (`storedUnencrypted`). Each settings
+  screen reports whether that secret is actually ciphertext, not
+  merely whether a key is set. To rotate the key, set the new
+  value as `VESH_SETTINGS_KEY` and keep the old one as
+  `VESH_SETTINGS_KEY_PREVIOUS` until every secret has been
+  re-saved or re-read (reads re-encrypt under the new key), then
+  remove the old one. With no env key set, storage stays
+  plaintext — the pre-fix behaviour — and Profile shows the owner
+  an honest "secrets are stored unencrypted — set
+  VESH_SETTINGS_KEY" warning instead of pretending otherwise. **Account deletion is now one atomic
   batch** — either every row goes or none does — the data
   **export now includes** wear logs, item challenges, tomorrow
   plans and the profile's style notes, and **Delete My Data**
