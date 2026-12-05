@@ -5236,6 +5236,23 @@ function SavedUnencryptedWarning() {
   );
 }
 
+/* Vision budgets (audit H-NEW4): the server-wide daily cap and
+   today's use, shown under AI Scan Settings so the owner can see
+   how much of the shared Gemini quota the whole app has spent.
+   The type is the getVisionSettings response shape — the new
+   budget fields arrive with the same query the section already
+   makes, no extra call. */
+function VisionBudgetNote({ settings }: {
+  settings: { visionDailyCap: number; visionGlobalDailyCap: number; visionGlobalUsedToday: number; demoSessionDailyCap: number; demoSessionUsedToday: number };
+}) {
+  return (
+    <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+      Server-wide AI scans today: {settings.visionGlobalUsedToday} / {settings.visionGlobalDailyCap} photo reads — the whole app shares that daily limit, so one Gemini key never burns unboundedly. Each account gets {settings.visionDailyCap} reads a day, and each demo sign-in gets {settings.demoSessionDailyCap}
+      {settings.demoSessionUsedToday > 0 ? ` (this demo sign-in has used ${settings.demoSessionUsedToday})` : ""}.
+    </p>
+  );
+}
+
 /* AI Scan settings: the Gemini API key for real vision detection.
    The key is written to the server only — this component can save or
    remove it and see whether one is configured, but the key itself is
@@ -5260,7 +5277,12 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
   });
   const configured = settings.data?.configured ?? false;
   if (settings.data && !settings.data.isOwner) {
-    return <OwnerManagedNote configured={configured} onText="Real AI scan is ON — a Gemini key is saved on the server." offText="No Gemini key is saved, so the upload scan is a starting guess." />;
+    return (
+      <div className="mt-4">
+        <OwnerManagedNote configured={configured} onText="Real AI scan is ON — a Gemini key is saved on the server." offText="No Gemini key is saved, so the upload scan is a starting guess." />
+        <VisionBudgetNote settings={settings.data} />
+      </div>
+    );
   }
   return (
     <div className="mt-4">
@@ -5294,6 +5316,7 @@ function VisionKeySettings({ userId, toast }: { userId: number; toast: (m: strin
         </>
       )}
       {settings.data ? <SecretsEncryptionNote encrypted={settings.data.secretsEncrypted} /> : null}
+      {settings.data ? <VisionBudgetNote settings={settings.data} /> : null}
       {savedUnencrypted ? <SavedUnencryptedWarning /> : null}
       {keyError ? <p className="mt-2 text-sm" style={{ color: "var(--danger)" }} role="alert">{keyError}</p> : null}
     </div>

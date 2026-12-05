@@ -1999,10 +1999,18 @@ async function getOwnerId(db: Db): Promise<number | null> {
    fresh install (no password accounts before this one) the new
    account claims ownership; when an owner already exists this is a
    no-op. getOwnerId's adoption would find the same account, so this
-   simply makes the claim explicit at the moment it happens. */
+   simply makes the claim explicit at the moment it happens. The
+   claim is a conditional insert — it only wins when no owner row
+   exists — so two first-registrations landing together can't both
+   claim it (audit H-NEW3); the loser's insert is a no-op and the
+   owner stays whoever claimed it first. */
 async function claimOwnershipIfFree(db: Db, userId: number): Promise<void> {
   if ((await getOwnerId(db)) === null) {
-    await setSetting(db, OWNER_SETTING, String(userId));
+    await claimBatch(db, () => [
+      db.insert(schema.appSettings)
+        .values({ key: OWNER_SETTING, value: String(userId), updatedAt: new Date() })
+        .onConflictDoNothing({ target: schema.appSettings.key }),
+    ]);
   }
 }
 
@@ -2134,6 +2142,28 @@ const RESET_REQ_MAX_PER_HOUR = 5;
 const GOOGLE_AUTH_STARTS_MAX_PER_HOUR = 30;
 const VISION_DAILY_CAP = 20;
 const VISION_COOLDOWN_MS = 15_000;
+/* H-NEW4 (2026-12-05): the shared demo account and the owner's one
+   Gemini key both need bounds on top of the per-account cap.
+   - VISION_GLOBAL_DAILY_CAP (200/day server-wide): 10x one
+     account's cap, so ten accounts at full tilt still fit, while
+     the owner's key can never burn unboundedly (N accounts x 20).
+     It sits an order of magnitude below the Gemini free tier's
+     ~1,500 requests/day for gemini-2.5-flash, so a legitimately
+     busy day still fits and the cap binds abuse, not use.
+   - DEMO_SESSION_DAILY_CAP (5/session/day): the demo account is
+     one shared account, so its 20/day pool used to be first-come-
+     first-served — one demo user (or a loop) burning 20 reads
+     starved every other demo user for the rest of the UTC day.
+     Each demo session now gets 5 reads/day of its own, on top of
+     the shared 20/day demo pool: at least four distinct demo
+     sessions can each scan a few photos before the pool itself
+     is the binding limit, and no single session can take it all.
+     The per-session counter is keyed by the SHA-256 hash of the
+     session token — the same hash the sessions table already
+     stores — never by the raw token, which is never stored or
+     logged anywhere. */
+const VISION_GLOBAL_DAILY_CAP = 200;
+const DEMO_SESSION_DAILY_CAP = 5;
 const MAX_WARDROBE_ITEMS = 500;
 const MAX_SAVED_OUTFITS = 200;
 const MAX_RUNWAY_PLANS = 50;
@@ -2141,70 +2171,292 @@ const MAX_BUY_ANALYSES_KEPT = 200;
 const MAX_FEEDBACK_KEPT = 1000;
 const MAX_WEAR_LOGS_KEPT = 2000;
 
-/* One rolling-window counter in app_settings: { start, count }.
-   readWindowCount reports the count inside the current window
-   (0 once the window has rolled); bumpWindowCount starts a fresh
-   window when the old one has expired, else increments. */
-type WindowCounter = { start: number; count: number };
+/* ------------------------------------------------------------------ */
+/* Atomic cap claims (audit H-NEW3: check-then-act races)              */
+/*                                                                     */
+/* Every cap in this file used to be a read in one statement and a     */
+/* write in a later one — visionGate then recordVisionCall,            */
+/* readWindowCount then bumpWindowCount, count-then-insert for the     */
+/* quotas, check-then-insert for lend / No-Buy / resisted. Two calls  */
+/* landing together could both read "under the cap" and both write,   */
+/* so the cap overshot (verified in the harness: 5 parallel scans     */
+/* past 19/20 all claimed, 5 parallel adds at 499 pieces made 504,    */
+/* 5 parallel lends made 5 active loans). The fix is one atomic       */
+/* unit per claim, built from two properties of the runtime:           */
+/*                                                                     */
+/* 1. db.batch is a single transaction on this runtime (libsql         */
+/*    wraps the statements in BEGIN/COMMIT; the SDK documents batch    */
+/*    as the portable atomic multi-statement write set). A batch       */
+/*    whose FIRST statement is an unconditional write takes the       */
+/*    write lock before any later statement reads, so the conditional  */
+/*    statement that follows evaluates against fresh data — a second   */
+/*    writer's batch either waits behind it or fails with a lock      */
+/*    error, never silently re-reads a stale snapshot. The scratch    */
+/*    row ("__claim_lock__" in app_settings) is that first write: it   */
+/*    is one row, written on every claim, and carries no meaning of    */
+/*    its own. A lone conditional statement would NOT be enough: a     */
+/*    statement's WHERE/SET can be evaluated against a snapshot       */
+/*    taken before a concurrent writer commits (a multi-process probe  */
+/*    showed 24 successful claims against a cap of 20 that way).       */
+/* 2. The guarded write itself is conditional SQL that fails when      */
+/*    the cap is already reached — an upsert with a WHERE on the       */
+/*    counter, or an INSERT ... SELECT ... WHERE over the live count   */
+/*    — so the batch either applies the claim or applies nothing,     */
+/*    and the caller learns which from the RETURNING rows (one row     */
+/*    = claimed, zero rows = refused).                                 */
+/*                                                                     */
+/* Lock contention across connections surfaces as SQLITE_BUSY          */
+/* ("database is locked" / commit-conflict errors) with a zero busy    */
+/* timeout, so claimBatch retries the whole batch a bounded number    */
+/* of times with a small jittered back-off. A failed batch applies     */
+/* nothing (the runtime rolls it back), so a retry can never           */
+/* double-claim. Inside one worker process the statements serialize   */
+/* anyway, so the retry loop is normally a no-op.                      */
+/*                                                                     */
+/* Cap numbers and user-visible messages are unchanged — only the     */
+/* concurrent overshoot is refused now.                                */
+/* ------------------------------------------------------------------ */
 
-async function readWindowCount(db: Db, key: string, windowMs: number): Promise<number> {
-  const raw = await getSetting(db, key);
-  if (!raw) return 0;
-  try {
-    const parsed = JSON.parse(raw) as WindowCounter;
-    if (typeof parsed.start !== "number" || typeof parsed.count !== "number") return 0;
-    return now() - parsed.start < windowMs ? parsed.count : 0;
-  } catch { return 0; }
+const CLAIM_LOCK_KEY = "__claim_lock__";
+const CLAIM_MAX_ATTEMPTS = 50;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function bumpWindowCount(db: Db, key: string, windowMs: number): Promise<number> {
-  const raw = await getSetting(db, key);
-  let counter: WindowCounter = { start: now(), count: 0 };
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as WindowCounter;
-      if (typeof parsed.start === "number" && typeof parsed.count === "number"
-        && now() - parsed.start < windowMs) {
-        counter = parsed;
-      }
-    } catch { /* corrupt counter — start fresh rather than fail the request */ }
+/* True when an error is lock contention from a concurrent writer
+   (libsql reports it as SQLITE_BUSY / "database is locked", and a
+   contended batch commit surfaces as "statements in progress") —
+   the only failures a claim batch retries. Anything else (a bad
+   statement, a constraint failure the caller must interpret) is
+   thrown straight through. */
+function isLockContention(err: unknown): boolean {
+  const texts: string[] = [];
+  let cur: unknown = err;
+  while (cur instanceof Error && texts.length < 4) {
+    texts.push(cur.message);
+    cur = (cur as { cause?: unknown }).cause;
   }
-  counter.count += 1;
-  await setSetting(db, key, JSON.stringify(counter));
-  return counter.count;
+  const joined = texts.join(" ");
+  return /database is locked|SQLITE_BUSY|statements in progress/i.test(joined);
+}
+
+/* True when an error is a unique-index violation — the hard guard
+   firing (see the migration 0018 indexes on loans and
+   resisted_purchases). Callers translate it into the same friendly
+   refusal the pre-check would have given, never a raw DB error. */
+function isUniqueViolation(err: unknown): boolean {
+  const texts: string[] = [];
+  let cur: unknown = err;
+  while (cur instanceof Error && texts.length < 4) {
+    texts.push(cur.message);
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return /unique constraint failed/i.test(texts.join(" "));
+}
+
+/* Runs the caller's claim statements as one batch, preceded by the
+   unconditional scratch write that takes the write lock first (see
+   the block comment above). Returns the batch results for the
+   caller's statements only (the scratch result is dropped). Retries
+   the whole batch while lock contention aborts it; a batch that
+   fails applies nothing, so retrying is safe. */
+async function claimBatch(db: Db, build: () => BatchItem<"sqlite">[]): Promise<unknown[]> {
+  let delayMs = 2;
+  for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
+    try {
+      const scratch = db.insert(schema.appSettings)
+        .values({ key: CLAIM_LOCK_KEY, value: "1", updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.appSettings.key,
+          set: { value: "1", updatedAt: new Date() },
+        });
+      const results = (await db.batch([scratch, ...build()])) as unknown as unknown[];
+      return results.slice(1);
+    } catch (err) {
+      if (!isLockContention(err) || attempt === CLAIM_MAX_ATTEMPTS - 1) throw err;
+      await sleepMs(delayMs + Math.floor(Math.random() * delayMs));
+      delayMs = Math.min(delayMs * 2, 32);
+    }
+  }
+  throw new Error("claimBatch: unreachable");
+}
+
+/* One rolling-window counter in app_settings: { start, count }.
+   claimWindowCount atomically claims one mint inside the window:
+   it starts a fresh window when the old one has expired, else
+   increments — and refuses (false) when the window is already at
+   the cap, all in a single conditional upsert, so parallel calls
+   can never mint past the cap. A corrupt stored value reads as an
+   expired window and starts fresh, exactly as the old read-then-
+   write code treated it. */
+type WindowCounter = { start: number; count: number };
+
+async function claimWindowCount(db: Db, key: string, windowMs: number, cap: number): Promise<boolean> {
+  const t = now();
+  const startExpr = sql`coalesce(cast(json_extract(${schema.appSettings.value}, '$.start') as integer), 0)`;
+  const countExpr = sql`coalesce(cast(json_extract(${schema.appSettings.value}, '$.count') as integer), 0)`;
+  const [rows] = await claimBatch(db, () => [
+    db.insert(schema.appSettings)
+      .values({ key, value: JSON.stringify({ start: t, count: 1 }), updatedAt: new Date(t) })
+      .onConflictDoUpdate({
+        target: schema.appSettings.key,
+        set: {
+          value: sql`case when ${t} - ${startExpr} >= ${windowMs}
+            then json_object('start', ${t}, 'count', 1)
+            else json_object('start', coalesce(cast(json_extract(${schema.appSettings.value}, '$.start') as integer), ${t}),
+                             'count', ${countExpr} + 1) end`,
+          updatedAt: new Date(t),
+        },
+        where: sql`${t} - ${startExpr} >= ${windowMs} or ${countExpr} < ${cap}`,
+      })
+      .returning({ value: schema.appSettings.value }),
+  ]);
+  return (rows as unknown[]).length === 1;
 }
 
 /* The vision budget (H7), shared by analyzeClothing and Snap &
    Style so both draw on the same per-account pool: VISION_DAILY_CAP
    Gemini calls per account per UTC day, at least VISION_COOLDOWN_MS
    apart. "daily" is answered before "cooldown" so a capped account
-   always hears the real reason. recordVisionCall is called just
-   before a Gemini call is made — an attempted call counts, because
-   it is the call itself that spends the owner's quota. */
+   always hears the real reason. claimVisionCall is the gate AND the
+   record in one atomic unit: it claims one call — incrementing the
+   day counter and stamping the last-call time in the same upsert —
+   and returns whether the call may proceed. An attempted call
+   counts, because it is the call itself that spends the owner's
+   quota, so callers make the Gemini call only when this returns
+   "ok". The day counter lives in the visionday:<userId>:<date> row
+   as {"c": <count>, "last": <ms>}; a legacy plain-integer row (from
+   before this change) still parses — its count is honoured and its
+   missing last-stamp reads as "no recent call". The separate
+   visionlast:<userId> rows are no longer written; the janitor still
+   sweeps the stale ones.
+   H-NEW4 (2026-12-05): the same claim also enforces the two
+   bounds above the per-account pool — the server-wide daily cap
+   (VISION_GLOBAL_DAILY_CAP, row visionglobal:<date>) and, for the
+   shared demo account, a per-session sub-budget
+   (DEMO_SESSION_DAILY_CAP, row visiondemo:<sessionTokenHash>:<date>
+   keyed by the SHA-256 hash of the session token, never the token
+   itself). All three counters are claimed by ONE INSERT ... SELECT
+   statement inside the same claimBatch: the SELECT lists one row
+   per counter and its WHERE requires every cap to still have room,
+   so the statement inserts all three rows or none — a refused
+   call consumes no budget anywhere, and concurrent calls cannot
+   overshoot any of the three caps (the scratch write in claimBatch
+   takes the write lock first, and the single statement evaluates
+   every condition against the same snapshot). Splitting the claim
+   into three separate upserts would NOT do: a later counter
+   refusing after an earlier one had already incremented would
+   burn budget on a call that never happens. The refused reason is
+   diagnosed afterwards from the stored counters, most specific
+   first: this demo session's sub-budget, then the account's daily
+   cap, then the server-wide cap, then the cooldown. */
 function visionDayKey(userId: number): string {
   return `visionday:${userId}:${new Date(now()).toISOString().slice(0, 10)}`;
 }
 
-async function visionGate(db: Db, userId: number): Promise<"ok" | "daily" | "cooldown"> {
-  const usedRaw = await getSetting(db, visionDayKey(userId));
-  const used = usedRaw ? Number.parseInt(usedRaw, 10) || 0 : 0;
-  if (used >= VISION_DAILY_CAP) return "daily";
-  const lastRaw = await getSetting(db, `visionlast:${userId}`);
-  const last = lastRaw ? Number.parseInt(lastRaw, 10) || 0 : 0;
-  if (last && now() - last < VISION_COOLDOWN_MS) return "cooldown";
-  return "ok";
+function visionGlobalKey(): string {
+  return `visionglobal:${new Date(now()).toISOString().slice(0, 10)}`;
 }
 
-async function recordVisionCall(db: Db, userId: number): Promise<void> {
-  const key = visionDayKey(userId);
-  const usedRaw = await getSetting(db, key);
-  const used = usedRaw ? Number.parseInt(usedRaw, 10) || 0 : 0;
-  await setSetting(db, key, String(used + 1));
-  await setSetting(db, `visionlast:${userId}`, String(now()));
+function visionDemoKey(sessionTokenHash: string): string {
+  return `visiondemo:${sessionTokenHash}:${new Date(now()).toISOString().slice(0, 10)}`;
+}
+
+/* Reads the claim count out of a visionday row — JSON {"c": n} now,
+   a plain integer before this change, 0 for anything unparseable. */
+function parseVisionCount(raw: string | null): number {
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw) as { c?: unknown };
+    if (typeof parsed === "object" && parsed !== null && typeof parsed.c === "number") return parsed.c;
+  } catch { /* not JSON — fall through to the legacy plain integer */ }
+  return Number.parseInt(raw, 10) || 0;
+}
+
+/* The live count for one vision counter row, as a SQL fragment:
+   the JSON {"c": n} count, a legacy plain-integer row, or 0 when
+   the row does not exist yet. Used inside the single claim
+   statement, where it is evaluated against the pre-claim row. */
+function visionCountSub(key: string) {
+  return sql`coalesce((select cast(json_extract(value, '$.c') as integer) from app_settings where key = ${key}), cast((select value from app_settings where key = ${key}) as integer), 0)`;
+}
+
+/* The last-call stamp for one vision counter row, as a SQL
+   fragment: the JSON {"last": ms} stamp, or 0 when the row is
+   missing or predates the stamp (a legacy row reads as "no recent
+   call", exactly as the old gate treated it). */
+function visionLastSub(key: string) {
+  return sql`coalesce((select cast(json_extract(value, '$.last') as integer) from app_settings where key = ${key}), 0)`;
+}
+
+type VisionClaim = "ok" | "daily" | "cooldown" | "demo-session" | "global";
+
+async function claimVisionCall(
+  db: Db,
+  userId: number,
+  opts?: { sessionTokenHash?: string | null },
+): Promise<VisionClaim> {
+  const acctKey = visionDayKey(userId);
+  const globalKey = visionGlobalKey();
+  const t = now();
+  /* Demo sessions only: the caller is the shared demo account when
+     its profile says so (email as well as provider — the demo row
+     predates the auth_provider column). A demo call with no usable
+     session hash (unreachable after requireAuth, which demands a
+     token) simply skips the sub-budget and falls back to the
+     shared pool, rather than refusing a legitimate demo scan. */
+  const profileRows = await db.select({ authProvider: schema.profiles.authProvider, email: schema.profiles.email })
+    .from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
+  const profile = profileRows[0];
+  const isDemo = profile?.authProvider === "demo" || profile?.email === DEMO_EMAIL;
+  const demoKey = isDemo && opts?.sessionTokenHash ? visionDemoKey(opts.sessionTokenHash) : null;
+  const acctCount = visionCountSub(acctKey);
+  const acctLast = visionLastSub(acctKey);
+  const globalCount = visionCountSub(globalKey);
+  const demoCount = demoKey ? visionCountSub(demoKey) : null;
+  /* One row per counter, all-or-nothing: the WHERE requires room
+     in every counter the call draws on, so a refused call inserts
+     nothing and a successful one advances all of them together. */
+  const counterRows = demoKey
+    ? sql`select ${acctKey} as k, json_object('c', ${acctCount} + 1, 'last', ${t}) as v
+        union all select ${globalKey}, json_object('c', ${globalCount} + 1, 'last', ${t})
+        union all select ${demoKey}, json_object('c', ${demoCount} + 1, 'last', ${t})`
+    : sql`select ${acctKey} as k, json_object('c', ${acctCount} + 1, 'last', ${t}) as v
+        union all select ${globalKey}, json_object('c', ${globalCount} + 1, 'last', ${t})`;
+  const roomWhere = demoKey
+    ? sql`${acctCount} < ${VISION_DAILY_CAP} and ${t} - ${acctLast} >= ${VISION_COOLDOWN_MS} and ${globalCount} < ${VISION_GLOBAL_DAILY_CAP} and ${demoCount} < ${DEMO_SESSION_DAILY_CAP}`
+    : sql`${acctCount} < ${VISION_DAILY_CAP} and ${t} - ${acctLast} >= ${VISION_COOLDOWN_MS} and ${globalCount} < ${VISION_GLOBAL_DAILY_CAP}`;
+  const [rows] = await claimBatch(db, () => [
+    db.insert(schema.appSettings)
+      .select(sql`select k, v, ${t} from (${counterRows}) where ${roomWhere}`)
+      .onConflictDoUpdate({
+        target: schema.appSettings.key,
+        set: { value: sql`excluded.value`, updatedAt: sql`excluded.updated_at` },
+      })
+      .returning({ value: schema.appSettings.value }),
+  ]);
+  const claimed = (rows as unknown[]).length;
+  const expected = demoKey ? 3 : 2;
+  if (claimed === expected) return "ok";
+  if (claimed !== 0) {
+    /* Unreachable by construction — the single statement inserts
+       all rows or none. Surfacing it beats silently miscounting. */
+    throw new Error("claimVisionCall: partial vision claim — some counters advanced without a call");
+  }
+  /* Refused — the claim itself is already decided and nothing was
+     consumed; these reads only pick which reason the caller
+     reports, most specific first. */
+  if (demoKey && parseVisionCount(await getSetting(db, demoKey)) >= DEMO_SESSION_DAILY_CAP) return "demo-session";
+  if (parseVisionCount(await getSetting(db, acctKey)) >= VISION_DAILY_CAP) return "daily";
+  if (parseVisionCount(await getSetting(db, globalKey)) >= VISION_GLOBAL_DAILY_CAP) return "global";
+  return "cooldown";
 }
 
 const VISION_DAILY_MESSAGE = "Daily AI scan limit reached — each account gets 20 photo reads a day, and yours are used up. The limit resets tomorrow; the starting-guess scan still works in the meantime.";
 const VISION_COOLDOWN_MESSAGE = "You're scanning quickly — photo reads need a few seconds between calls, so this photo wasn't read.";
+const VISION_DEMO_SESSION_MESSAGE = "Demo limit reached — each demo sign-in gets 5 photo reads a day, and this one has used them. The demo account's reads are shared by everyone trying the app, so one sign-in can't take them all. Try again tomorrow, or create your own free account for 20 reads a day.";
+const VISION_GLOBAL_MESSAGE = "Today's AI scan limit for the whole app is reached — the server allows 200 photo reads a day across all accounts, and they're used up. The limit resets tomorrow; the starting-guess scan still works in the meantime.";
 
 /* Retention trim (H8): keeps a user's newest `keep` rows in one of
    the append-only tables. Table names are fixed server-side
@@ -2261,7 +2513,8 @@ async function runJanitor(db: Db): Promise<void> {
   const settingRows = await db.select({ key: schema.appSettings.key, value: schema.appSettings.value })
     .from(schema.appSettings);
   for (const row of settingRows) {
-    if (row.key.startsWith("visionday:") && !row.key.endsWith(`:${today}`)) {
+    if ((row.key.startsWith("visionday:") || row.key.startsWith("visionglobal:") || row.key.startsWith("visiondemo:"))
+      && !row.key.endsWith(`:${today}`)) {
       await db.delete(schema.appSettings).where(eq(schema.appSettings.key, row.key));
     } else if (row.key.startsWith("visionlast:")) {
       const stamp = Number.parseInt(row.value, 10);
@@ -3287,11 +3540,13 @@ export const Actions = {
       if (!config) throw new Error(GOOGLE_NOT_CONFIGURED_MESSAGE);
       /* Flow-start throttle (audit H3): this action is
          unauthenticated, so an unthrottled caller could mint
-         states (and fill the states table) without limit. */
-      if ((await readWindowCount(db, "googleauth:starts", HOUR_MS)) >= GOOGLE_AUTH_STARTS_MAX_PER_HOUR) {
+         states (and fill the states table) without limit. The
+         claim is atomic (audit H-NEW3): checking the window and
+         spending one start are one conditional upsert, so parallel
+         starts can't slip past the 30/hour cap together. */
+      if (!(await claimWindowCount(db, "googleauth:starts", HOUR_MS, GOOGLE_AUTH_STARTS_MAX_PER_HOUR))) {
         throw new Error("Too many Google sign-in attempts right now — try again in a few minutes, or use your email and password.");
       }
-      await bumpWindowCount(db, "googleauth:starts", HOUR_MS);
       /* Opportunistic cleanup of expired states, then mint a fresh
          single-use state + nonce pair for this attempt. */
       await db.delete(schema.googleOauthStates)
@@ -3355,8 +3610,16 @@ export const Actions = {
         .where(eq(schema.googleOauthStates.stateHash, stateHash)).limit(1);
       const stateRow = stateRows[0];
       if (!stateRow) return fail();
-      await db.delete(schema.googleOauthStates)
-        .where(eq(schema.googleOauthStates.stateHash, stateHash));
+      /* Consumed (deleted) before the exchange, so no callback —
+         successful or not — can ever be replayed. The delete
+         reports whether it removed the row: a racing callback
+         with the same state finds nothing left to consume and
+         fails here (audit H-NEW3), instead of both proceeding to
+         exchange the same single-use code. */
+      const consumed = await db.delete(schema.googleOauthStates)
+        .where(eq(schema.googleOauthStates.stateHash, stateHash))
+        .returning({ stateHash: schema.googleOauthStates.stateHash });
+      if (consumed.length === 0) return fail();
       if (stateRow.expiresAt.getTime() <= now()) return fail();
       /* Exchange the code for tokens. The client secret never leaves
          the server; Google's own errors (bad code, wrong client,
@@ -3656,12 +3919,13 @@ export const Actions = {
            mints per email per rolling hour. Past the cap the
            response stays the same generic success — no new code,
            no new email, and (on the hosted app) no new agent Gmail
-           task is spawned. */
+           task is spawned. The claim is atomic (audit H-NEW3):
+           checking the window and spending one mint are one
+           conditional upsert, so parallel requests can't mint
+           past the cap together. */
         const reqKey = `resetreq:${email}`;
-        const overCap = !liveCode
-          && (await readWindowCount(db, reqKey, HOUR_MS)) >= RESET_REQ_MAX_PER_HOUR;
-        if (!locked && !liveCode && !overCap) {
-          await bumpWindowCount(db, reqKey, HOUR_MS);
+        if (!locked && !liveCode
+          && (await claimWindowCount(db, reqKey, HOUR_MS, RESET_REQ_MAX_PER_HOUR))) {
           const code = await mintCode(db, schema.passwordResets, email);
           /* How the email is sent depends on where this server runs
              (see deliverCodeEmail): the user's own agent through
@@ -3757,10 +4021,11 @@ export const Actions = {
            re-requesting can't kill it or spam the inbox. */
         const liveCode = Boolean(existingRows[0] && existingRows[0].expiresAt.getTime() > now());
         const reqKey = `unlockreq:${email}`;
-        const overCap = !liveCode
-          && (await readWindowCount(db, reqKey, HOUR_MS)) >= UNLOCK_REQ_MAX_PER_HOUR;
-        if (!liveCode && !overCap) {
-          await bumpWindowCount(db, reqKey, HOUR_MS);
+        /* Minting is throttled like reset requests (audit M1/H-NEW3):
+           at most 5 codes per email per rolling hour, claimed
+           atomically — parallel requests can't mint past the cap. */
+        if (!liveCode
+          && (await claimWindowCount(db, reqKey, HOUR_MS, UNLOCK_REQ_MAX_PER_HOUR))) {
           const code = await mintCode(db, schema.unlockCodes, email);
           const delivery = await deliverCodeEmail(ctx, db, {
             to: email, name: profile.name, code, purpose: "unlock",
@@ -3811,9 +4076,13 @@ export const Actions = {
 
   getVisionSettings: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan, whether the caller is the app owner (only the owner sees the save/remove form), and whether the stored key is actually encrypted at rest (audit M2 — true only when the stored value is ciphertext, not merely when the server has a VESH_SETTINGS_KEY; false is surfaced honestly in Profile, never hidden). The key itself is stored server-side and is never returned — only these booleans ever reach the client.",
+    description: "AI Scan settings: reports whether a Google Gemini API key is configured for the real vision scan, whether the caller is the app owner (only the owner sees the save/remove form), and whether the stored key is actually encrypted at rest (audit M2 — true only when the stored value is ciphertext, not merely when the server has a VESH_SETTINGS_KEY; false is surfaced honestly in Profile, never hidden). Also reports the vision budgets (audit H-NEW4) so the owner can see them in Profile: the per-account daily cap (20), the server-wide daily cap (200) and how many of it today is already used, and the per-demo-session daily cap (5) with this session's use so far (0 for non-demo accounts). The key itself is stored server-side and is never returned — only these booleans and counts ever reach the client.",
     request: z.object({ ...authFields }),
-    response: z.object({ configured: z.boolean(), provider: z.string(), isOwner: z.boolean(), secretsEncrypted: z.boolean() }),
+    response: z.object({
+      configured: z.boolean(), provider: z.string(), isOwner: z.boolean(), secretsEncrypted: z.boolean(),
+      visionDailyCap: z.number(), visionGlobalDailyCap: z.number(), visionGlobalUsedToday: z.number(),
+      demoSessionDailyCap: z.number(), demoSessionUsedToday: z.number(),
+    }),
     async handler(ctx, args) {
       const userId = await requireAuth(ctx, args);
       const db = ctx.db<typeof schema>();
@@ -3822,10 +4091,28 @@ export const Actions = {
          to ciphertext in place. */
       const keyEncrypted = await isSecretEncrypted(db, GEMINI_KEY_SETTING);
       const key = await getSecretSetting(ctx, db, GEMINI_KEY_SETTING);
+      const globalUsed = parseVisionCount(await getSetting(db, visionGlobalKey()));
+      /* This session's demo use, for the demo account only: the
+         counter is keyed by the session-token hash, exactly as the
+         claim is — the raw token never leaves the request. */
+      let demoUsed = 0;
+      if (args.sessionToken) {
+        const rows = await db.select({ authProvider: schema.profiles.authProvider, email: schema.profiles.email })
+          .from(schema.profiles).where(eq(schema.profiles.id, userId)).limit(1);
+        const profile = rows[0];
+        if (profile?.authProvider === "demo" || profile?.email === DEMO_EMAIL) {
+          demoUsed = parseVisionCount(await getSetting(db, visionDemoKey(await sha256Hex(args.sessionToken))));
+        }
+      }
       return {
         configured: Boolean(key), provider: "Google Gemini vision",
         isOwner: await isOwner(db, userId),
         secretsEncrypted: keyEncrypted,
+        visionDailyCap: VISION_DAILY_CAP,
+        visionGlobalDailyCap: VISION_GLOBAL_DAILY_CAP,
+        visionGlobalUsedToday: globalUsed,
+        demoSessionDailyCap: DEMO_SESSION_DAILY_CAP,
+        demoSessionUsedToday: demoUsed,
       };
     },
   }),
@@ -4083,19 +4370,62 @@ export const Actions = {
         throw new Error(`Your wardrobe is at its ${MAX_WARDROBE_ITEMS}-piece limit — remove a piece you're done with before adding another.`);
       }
       const photoBlobKey = args.photo ? await storePhoto(ctx, userId, args.photo) : null;
-      const rows = await db.insert(schema.wardrobeItems).values({
-        userId: userId, brand: args.brand, productUrl: args.productUrl?.trim() ? args.productUrl.trim() : null, retailer: args.retailer,
-        name: args.name, category: args.category, slot: args.slot,
-        color: args.color, colorHex: args.colorHex, pattern: args.pattern, material: args.material,
-        style: args.style, fit: args.fit, occasions: JSON.stringify(args.occasions),
-        season: args.season, formality: args.formality, price: args.price,
-        mrp: args.mrp && args.mrp > 0 ? args.mrp : null,
-        favorite: args.favorite ? 1 : 0,
-        imageKey: args.imageKey,
-        photoBlobKey,
-      }).returning({ id: schema.wardrobeItems.id });
-      const row = rows[0];
-      if (!row) throw new Error("addItem failed");
+      /* Quota (audit H8/H-NEW3): the count above is a fast path so a
+         full wardrobe refuses before a photo is stored; the real
+         guard is this conditional insert — it inserts only while
+         the live count is still under the cap, inside the same
+         claim batch, so parallel adds can't push the wardrobe past
+         500 together. A refused insert means the cap was hit in
+         the meantime: the just-stored photo blob is removed again
+         so no orphan is left behind, and the refusal carries the
+         same message as the fast path. The SELECT lists every
+         wardrobe_items column in table order (drizzle requires an
+         insert-select to match the table definition exactly) and
+         reads its single row from the claim-lock row the batch
+         just wrote. */
+      const t = now();
+      const [inserted] = await claimBatch(db, () => [
+        db.insert(schema.wardrobeItems).select(
+          db.select({
+            id: (sql`null`).as("id"),
+            userId: (sql`${userId}`).as("userId"),
+            brand: (sql`${args.brand}`).as("brand"),
+            productUrl: (args.productUrl?.trim() ? sql`${args.productUrl.trim()}` : sql`null`).as("productUrl"),
+            retailer: (sql`${args.retailer}`).as("retailer"),
+            name: (sql`${args.name}`).as("name"),
+            category: (sql`${args.category}`).as("category"),
+            slot: (sql`${args.slot}`).as("slot"),
+            color: (sql`${args.color}`).as("color"),
+            colorHex: (sql`${args.colorHex}`).as("colorHex"),
+            pattern: (sql`${args.pattern}`).as("pattern"),
+            material: (sql`${args.material}`).as("material"),
+            style: (sql`${args.style}`).as("style"),
+            fit: (sql`${args.fit}`).as("fit"),
+            occasions: (sql`${JSON.stringify(args.occasions)}`).as("occasions"),
+            season: (sql`${args.season}`).as("season"),
+            formality: (sql`${args.formality}`).as("formality"),
+            price: (sql`${args.price}`).as("price"),
+            mrp: (args.mrp && args.mrp > 0 ? sql`${args.mrp}` : sql`null`).as("mrp"),
+            wornCount: (sql`0`).as("wornCount"),
+            lastWornAt: (sql`null`).as("lastWornAt"),
+            favorite: (sql`${args.favorite ? 1 : 0}`).as("favorite"),
+            imageKey: (args.imageKey != null ? sql`${args.imageKey}` : sql`null`).as("imageKey"),
+            photoBlobKey: (photoBlobKey != null ? sql`${photoBlobKey}` : sql`null`).as("photoBlobKey"),
+            wearsSinceWash: (sql`0`).as("wearsSinceWash"),
+            createdAt: (sql`${t}`).as("createdAt"),
+          })
+            .from(schema.appSettings)
+            .where(and(
+              eq(schema.appSettings.key, CLAIM_LOCK_KEY),
+              sql`(select count(*) from wardrobe_items where user_id = ${userId}) < ${MAX_WARDROBE_ITEMS}`,
+            )),
+        ).returning({ id: schema.wardrobeItems.id }),
+      ]);
+      const row = (inserted as { id: number }[])[0];
+      if (!row) {
+        await deletePhotoBlob(ctx, photoBlobKey);
+        throw new Error(`Your wardrobe is at its ${MAX_WARDROBE_ITEMS}-piece limit — remove a piece you're done with before adding another.`);
+      }
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -4327,14 +4657,36 @@ export const Actions = {
       if (existingCount.length >= MAX_SAVED_OUTFITS) {
         throw new Error(`You've saved ${MAX_SAVED_OUTFITS} outfits — that's the collection limit. Delete one you no longer need before saving another.`);
       }
-      const rows = await db.insert(schema.savedOutfits).values({
-        userId: userId, title: args.title, itemIds: JSON.stringify(args.itemIds),
-        occasion: args.occasion, matchScore: args.matchScore, explanation: args.explanation,
-      }).returning({ id: schema.savedOutfits.id });
+      /* Quota (audit H8/H-NEW3): the count above is the fast path;
+         the real guard is this conditional insert (see addItem) —
+         it saves only while the live count is still under 200, so
+         parallel saves can't push the collection past the cap. */
+      const t = now();
+      const [inserted] = await claimBatch(db, () => [
+        db.insert(schema.savedOutfits).select(
+          db.select({
+            id: (sql`null`).as("id"),
+            userId: (sql`${userId}`).as("userId"),
+            title: (sql`${args.title}`).as("title"),
+            itemIds: (sql`${JSON.stringify(args.itemIds)}`).as("itemIds"),
+            occasion: (sql`${args.occasion}`).as("occasion"),
+            matchScore: (sql`${args.matchScore}`).as("matchScore"),
+            explanation: (sql`${args.explanation}`).as("explanation"),
+            createdAt: (sql`${t}`).as("createdAt"),
+          })
+            .from(schema.appSettings)
+            .where(and(
+              eq(schema.appSettings.key, CLAIM_LOCK_KEY),
+              sql`(select count(*) from saved_outfits where user_id = ${userId}) < ${MAX_SAVED_OUTFITS}`,
+            )),
+        ).returning({ id: schema.savedOutfits.id }),
+      ]);
+      const row = (inserted as { id: number }[])[0];
+      if (!row) {
+        throw new Error(`You've saved ${MAX_SAVED_OUTFITS} outfits — that's the collection limit. Delete one you no longer need before saving another.`);
+      }
       await db.insert(schema.feedback).values({ userId: userId, kind: "saved", detail: args.title });
       await trimUserRows(db, "feedback", userId, MAX_FEEDBACK_KEPT);
-      const row = rows[0];
-      if (!row) throw new Error("saveOutfit failed");
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -4387,7 +4739,7 @@ export const Actions = {
 
   analyzeClothing: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "Clothing scan. With a Gemini API key configured (Profile → AI Scan settings) and a photo supplied, the photo goes to Google Gemini vision and the result is its real reading of the garment (source \"vision\"). Otherwise this is the starting-guess scan: category/colour/pattern/material/style/season suggested from the filename or a chosen sample (source \"guess\"). Either way the result is a draft the user reviews and edits before adding — no confidence score is claimed. Vision calls are capped per account (audit H7): 20 per day shared with Snap & Style, with a 15-second cooldown between calls — hitting the cap or the cooldown returns the starting guess with the reason stated in providerNote, and no Gemini call is made.",
+    description: "Clothing scan. With a Gemini API key configured (Profile → AI Scan settings) and a photo supplied, the photo goes to Google Gemini vision and the result is its real reading of the garment (source \"vision\"). Otherwise this is the starting-guess scan: category/colour/pattern/material/style/season suggested from the filename or a chosen sample (source \"guess\"). Either way the result is a draft the user reviews and edits before adding — no confidence score is claimed. Vision calls are capped per account (audit H7): 20 per day shared with Snap & Style, with a 15-second cooldown between calls — plus a server-wide 200 per day across all accounts and 5 per day per demo sign-in (audit H-NEW4) — hitting a cap or the cooldown returns the starting guess with the reason stated in providerNote, and no Gemini call is made.",
     request: z.object({
       ...authFields,
       hint: z.string().max(120).default(""),
@@ -4452,15 +4804,30 @@ export const Actions = {
             decoded = { bytes: d.bytes, contentType: d.sniffed.contentType };
           } catch { decoded = null; }
           if (decoded && ["image/jpeg", "image/png", "image/webp"].includes(decoded.contentType)) {
-            /* Vision budget (audit H7): the owner's one Gemini key
-               serves every account, so calls are capped per account
-               — 20/day, 15s apart, demo included. A capped account
-               gets the starting guess with the limit stated, never
-               a silent Gemini call. */
-            const gate = await visionGate(db, userId);
-            if (gate === "daily") {
+            /* Vision budget (audit H7, extended by H-NEW4): the
+               owner's one Gemini key serves every account, so calls
+               are capped per account — 20/day, 15s apart, demo
+               included — plus a server-wide 200/day cap and, for
+               the shared demo account, 5 reads per demo session per
+               day so one demo sign-in can't starve the rest. A
+               capped account gets the starting guess with the limit
+               stated, never a silent Gemini call. The claim is
+               atomic (audit H-NEW3): the gate and the record are
+               one conditional statement claiming every counter at
+               once, so parallel scans can't claim the same slot —
+               and a refused call consumes no budget anywhere. The
+               session-token hash keys the demo sub-budget; the raw
+               token is never stored or logged. */
+            const claim = await claimVisionCall(db, userId, {
+              sessionTokenHash: args.sessionToken ? await sha256Hex(args.sessionToken) : null,
+            });
+            if (claim === "daily") {
               providerNote = `${VISION_DAILY_MESSAGE} This result is the starting guess — check & fix before you add.`;
-            } else if (gate === "cooldown") {
+            } else if (claim === "demo-session") {
+              providerNote = `${VISION_DEMO_SESSION_MESSAGE} This result is the starting guess — check & fix before you add.`;
+            } else if (claim === "global") {
+              providerNote = `${VISION_GLOBAL_MESSAGE} This result is the starting guess — check & fix before you add.`;
+            } else if (claim === "cooldown") {
               /* Not an error: bulk uploads scan photos back-to-back,
                  so a hard refusal would break the queue. The photo
                  simply isn't read this time — the guess (plus the
@@ -4468,7 +4835,6 @@ export const Actions = {
                  the note says why. */
               providerNote = `${VISION_COOLDOWN_MESSAGE} This result is the starting guess — check & fix before you add.`;
             } else {
-              await recordVisionCall(db, userId);
               const vision = await geminiVisionDetect(apiKey, decoded.bytes, decoded.contentType, sample);
               if (vision) {
                 detected = { ...vision, occasions: occasionsForFormality(vision.formality), suggestedMrp: null as number | null };
@@ -4948,7 +5314,7 @@ export const Actions = {
 
   analyzeOutfitPhoto: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "Snap & Style (analyzeOutfit): scores an outfit and returns clickable improvement suggestions anchored on pieces the user actually owns. When the user uploads a photo AND a Gemini key is configured, the photo itself is sent to Gemini vision and the score reads the photographed outfit (source \"vision\", audit H5) — drawing on the same per-account daily vision budget as the clothing scan. With no photo, no key, or a failed vision call, the score is the sample/style score for a look assembled from the user's wardrobe (source \"sample\") and providerNote says so plainly — the result never claims the photo was analysed when it wasn't.",
+    description: "Snap & Style (analyzeOutfit): scores an outfit and returns clickable improvement suggestions anchored on pieces the user actually owns. When the user uploads a photo AND a Gemini key is configured, the photo itself is sent to Gemini vision and the score reads the photographed outfit (source \"vision\", audit H5) — drawing on the same per-account daily vision budget as the clothing scan (20/day, plus the server-wide 200/day and 5-per-demo-session caps, audit H-NEW4). With no photo, no key, or a failed vision call, the score is the sample/style score for a look assembled from the user's wardrobe (source \"sample\") and providerNote says so plainly — the result never claims the photo was analysed when it wasn't.",
     request: z.object({
       ...authFields,
       hint: z.string().max(120).default(""),
@@ -5015,13 +5381,25 @@ export const Actions = {
             decoded = { bytes: d.bytes, contentType: d.sniffed.contentType };
           } catch { decoded = null; }
           if (decoded && ["image/jpeg", "image/png", "image/webp"].includes(decoded.contentType)) {
-            const gate = await visionGate(db, userId);
-            if (gate === "daily") {
+            /* The claim is atomic (audit H-NEW3): the gate and the
+               record are one conditional statement claiming every
+               counter at once — the per-account 20/day, the
+               server-wide 200/day and, for demo sessions, the
+               5-per-session sub-budget — so parallel scores can't
+               claim the same vision slot, and a refused call
+               consumes no budget anywhere. */
+            const claim = await claimVisionCall(db, userId, {
+              sessionTokenHash: args.sessionToken ? await sha256Hex(args.sessionToken) : null,
+            });
+            if (claim === "daily") {
               providerNote = `${VISION_DAILY_MESSAGE} This is the sample/style score instead — it scores a look from your wardrobe, not your photo.`;
-            } else if (gate === "cooldown") {
+            } else if (claim === "demo-session") {
+              providerNote = `${VISION_DEMO_SESSION_MESSAGE} This is the sample/style score instead — it scores a look from your wardrobe, not your photo.`;
+            } else if (claim === "global") {
+              providerNote = `${VISION_GLOBAL_MESSAGE} This is the sample/style score instead — it scores a look from your wardrobe, not your photo.`;
+            } else if (claim === "cooldown") {
               providerNote = `${VISION_COOLDOWN_MESSAGE} This is the sample/style score instead — it scores a look from your wardrobe, not your photo.`;
             } else {
-              await recordVisionCall(db, userId);
               const vision = await geminiOutfitScore(apiKey, decoded.bytes, decoded.contentType);
               if (vision) {
                 breakdown = vision.breakdown;
@@ -6012,10 +6390,45 @@ export const Actions = {
         throw new Error(`Your ${item.name.toLowerCase()} is already out on loan — mark it returned before lending it again.`);
       }
       const due = new Date(now() + args.dueDays * DAY);
-      await db.insert(schema.loans).values({
-        userId: userId, itemId: args.itemId, borrower: args.borrower.trim(),
-        note: args.note.trim(), lentAt: new Date(), dueAt: due,
-      });
+      /* Double-lend guard (audit L5/H-NEW3): the open-loan check
+         above is the fast path; the real guard is this conditional
+         insert — it lends only while no active loan exists for the
+         piece, inside the same claim batch, so parallel lends can't
+         put one piece out twice. The partial unique index from
+         migration 0018 is the backstop: if it ever fires (no other
+         code path inserts loans today), the same already-out
+         message is returned instead of a raw DB error. */
+      const t = now();
+      let inserted: unknown;
+      try {
+        [inserted] = await claimBatch(db, () => [
+          db.insert(schema.loans).select(
+            db.select({
+              id: (sql`null`).as("id"),
+              userId: (sql`${userId}`).as("userId"),
+              itemId: (sql`${args.itemId}`).as("itemId"),
+              borrower: (sql`${args.borrower.trim()}`).as("borrower"),
+              note: (sql`${args.note.trim()}`).as("note"),
+              lentAt: (sql`${t}`).as("lentAt"),
+              dueAt: (sql`${due.getTime()}`).as("dueAt"),
+              returnedAt: (sql`null`).as("returnedAt"),
+            })
+              .from(schema.appSettings)
+              .where(and(
+                eq(schema.appSettings.key, CLAIM_LOCK_KEY),
+                sql`not exists (select 1 from loans where user_id = ${userId} and item_id = ${args.itemId} and returned_at is null)`,
+              )),
+          ).returning({ id: schema.loans.id }),
+        ]);
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          throw new Error(`Your ${item.name.toLowerCase()} is already out on loan — mark it returned before lending it again.`);
+        }
+        throw err;
+      }
+      if ((inserted as unknown[]).length === 0) {
+        throw new Error(`Your ${item.name.toLowerCase()} is already out on loan — mark it returned before lending it again.`);
+      }
       ctx.invalidateQueries();
       const dueDate = due.toISOString().slice(0, 10);
       return {
@@ -6174,11 +6587,35 @@ export const Actions = {
       });
       const checklist = [...usedNames, ...cfg.essentials];
       const title = `${args.eventType} — ${args.days}-day runway`;
-      const inserted = await db.insert(schema.runwayPlans).values({
-        userId: userId, eventType: args.eventType, title,
-        daysJson: JSON.stringify(stored), checklistJson: JSON.stringify(checklist),
-      }).returning({ id: schema.runwayPlans.id });
-      const row = inserted[0];
+      /* Quota (audit H8/H-NEW3): the count above is the fast path
+         so a full collection refuses before the plan is built; the
+         real guard is this conditional insert (see addItem) — it
+         saves only while the live count is still under 50, so
+         parallel generations can't push the collection past the
+         cap together. */
+      const t = now();
+      const [inserted] = await claimBatch(db, () => [
+        db.insert(schema.runwayPlans).select(
+          db.select({
+            id: (sql`null`).as("id"),
+            userId: (sql`${userId}`).as("userId"),
+            eventType: (sql`${args.eventType}`).as("eventType"),
+            title: (sql`${title}`).as("title"),
+            daysJson: (sql`${JSON.stringify(stored)}`).as("daysJson"),
+            checklistJson: (sql`${JSON.stringify(checklist)}`).as("checklistJson"),
+            createdAt: (sql`${t}`).as("createdAt"),
+          })
+            .from(schema.appSettings)
+            .where(and(
+              eq(schema.appSettings.key, CLAIM_LOCK_KEY),
+              sql`(select count(*) from runway_plans where user_id = ${userId}) < ${MAX_RUNWAY_PLANS}`,
+            )),
+        ).returning({ id: schema.runwayPlans.id }),
+      ]);
+      const row = (inserted as { id: number }[])[0];
+      if (!row) {
+        throw new Error(`You've saved ${MAX_RUNWAY_PLANS} runway plans — that's the limit. Delete an old plan before generating another.`);
+      }
       ctx.invalidateQueries();
       const byId = new Map(items.map((i) => [i.id, i]));
       return {
@@ -6403,9 +6840,40 @@ export const Actions = {
         throw new Error("A No-Buy Challenge is already running — end it first if you want to restart the clock.");
       }
       const startedAt = new Date();
-      await db.insert(schema.noBuyChallenges).values({
-        userId: userId, startedAt, targetDays: args.targetDays, status: "active",
-      });
+      /* One-active guard (audit H-NEW3): the check above is the fast
+         path; the real guard is this conditional insert — it starts
+         a challenge only while no still-running active challenge
+         exists, inside the same claim batch, so parallel starts
+         can't create two. "Running" is the read-time rule the
+         action already used: status 'active' AND fewer than
+         target_days elapsed since started_at (a challenge whose
+         days have elapsed reads as completed, so a new one may
+         start). No static partial unique index fits that shape —
+         a WHERE status='active' index would also block the
+         legitimate restart after a challenge's days have elapsed —
+         so the conditional insert IS the guard here, and it uses
+         exactly the same elapsed-days test as the reads. */
+      const t = startedAt.getTime();
+      const [inserted] = await claimBatch(db, () => [
+        db.insert(schema.noBuyChallenges).select(
+          db.select({
+            id: (sql`null`).as("id"),
+            userId: (sql`${userId}`).as("userId"),
+            startedAt: (sql`${t}`).as("startedAt"),
+            targetDays: (sql`${args.targetDays}`).as("targetDays"),
+            status: (sql`'active'`).as("status"),
+            endedAt: (sql`null`).as("endedAt"),
+          })
+            .from(schema.appSettings)
+            .where(and(
+              eq(schema.appSettings.key, CLAIM_LOCK_KEY),
+              sql`not exists (select 1 from no_buy_challenges where user_id = ${userId} and status = 'active' and (${t} - started_at) / 86400000 < target_days)`,
+            )),
+        ).returning({ id: schema.noBuyChallenges.id }),
+      ]);
+      if ((inserted as unknown[]).length === 0) {
+        throw new Error("A No-Buy Challenge is already running — end it first if you want to restart the clock.");
+      }
       ctx.invalidateQueries();
       return { ok: true, startedAt: startedAt.toISOString(), targetDays: args.targetDays };
     },
@@ -6468,9 +6936,51 @@ export const Actions = {
           message: `Already logged today — "${label}" is already in today's resisted list, so it counts once. Log it again tomorrow if the temptation comes back.`,
         };
       }
-      await db.insert(schema.resistedPurchases).values({
-        userId: userId, challengeId: active.id, label, price: args.price,
-      });
+      /* Once-per-day guard (audit M4/H-NEW3): the same-label check
+         above is the fast path; the real guard is this conditional
+         insert — it logs only when no row for this challenge, label
+         (case-insensitive) and UTC day exists yet, inside the same
+         claim batch, so parallel logs of one temptation can't count
+         it twice. The partial unique index from migration 0018 is
+         the backstop: if it fires, the call falls through to the
+         same already-logged-today answer below instead of a raw DB
+         error. */
+      const t = now();
+      let inserted: unknown;
+      try {
+        [inserted] = await claimBatch(db, () => [
+          db.insert(schema.resistedPurchases).select(
+            db.select({
+              id: (sql`null`).as("id"),
+              userId: (sql`${userId}`).as("userId"),
+              challengeId: (sql`${active.id}`).as("challengeId"),
+              label: (sql`${label}`).as("label"),
+              price: (sql`${args.price}`).as("price"),
+              createdAt: (sql`${t}`).as("createdAt"),
+            })
+              .from(schema.appSettings)
+              .where(and(
+                eq(schema.appSettings.key, CLAIM_LOCK_KEY),
+                sql`not exists (select 1 from resisted_purchases where challenge_id = ${active.id} and lower(trim(label)) = lower(trim(${label})) and date(created_at / 1000, 'unixepoch') = ${today})`,
+              )),
+          ).returning({ id: schema.resistedPurchases.id }),
+        ]);
+      } catch (err) {
+        if (!isUniqueViolation(err)) throw err;
+        inserted = [];
+      }
+      if ((inserted as unknown[]).length === 0) {
+        /* A racing call logged it first (or the index caught it):
+           re-read for the current totals and answer exactly as the
+           fast path above does. */
+        const mineNow = await db.select().from(schema.resistedPurchases)
+          .where(eq(schema.resistedPurchases.challengeId, active.id));
+        const savedTotal = mineNow.reduce((a, r) => a + r.price, 0);
+        return {
+          ok: true, savedTotal, resistedCount: mineNow.length,
+          message: `Already logged today — "${label}" is already in today's resisted list, so it counts once. Log it again tomorrow if the temptation comes back.`,
+        };
+      }
       const after = [...mine, { price: args.price }];
       const savedTotal = after.reduce((a, r) => a + r.price, 0);
       ctx.invalidateQueries();

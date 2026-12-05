@@ -160,15 +160,14 @@ derived from the wardrobe rows, never stored as frozen counters.
   18+ confirmation, and new accounts must enter an emailed
   6-digit verification code (same channel as password reset)
   before they can sign in; duplicate emails and unverified logins
-  get generic responses, and registration is rate-limited. See
-  **ARCHITECTURE.md** and **DATA-PLAN.md** for the full design
+  get generic responses, and registration is rate-limited. Re-
+  registering an unverified email only refreshes its verification
+  code — the stored password is never overwritten, so knowing an
+  unverified email can't set the account's password (audit
+  H-NEW1, 2026-12-03). See **ARCHITECTURE.md** and **DATA-PLAN.md** for the full design
   and the sandbox verification record, including the named limits
   (emailed-code delivery itself needs a real inbox / verified
   domain to observe).
-  Re-registering an unverified email only refreshes its verification
-  code — the stored password is never overwritten, so knowing an
-  unverified email can't set the account's password (audit H-NEW1,
-  2026-12-03).
 - **Next-tier auth & abuse fixes** (2026-12-03, hacker + lawyer
   audit H2/H3/H9 — migration 0016): password-reset **requests**
   are throttled (at most 5 codes minted per email per hour, and a

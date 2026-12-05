@@ -1,4 +1,5 @@
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const profiles = sqliteTable("profiles", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -111,7 +112,17 @@ export const resetAttempts = sqliteTable("reset_attempts", {
    counters in the same table: password-reset request windows
    ("resetreq:<email>"), the Google flow-start window
    ("googleauth:starts"), and per-account Gemini vision usage
-   ("visionday:<userId>:<date>" / "visionlast:<userId>") — all
+   ("visionday:<userId>:<date>" / — the day counter is now one JSON
+   value {"c": <calls>, "last": <ms of last call>} claimed atomically
+   (audit H-NEW3); a legacy plain-integer row still parses. The
+   separate "visionlast:<userId>" cooldown stamps are no longer
+   written — the janitor still sweeps the stale ones. Audit H-NEW4
+   adds two more counters claimed in the same atomic statement:
+   the server-wide daily cap ("visionglobal:<date>", {"c": n},
+   200/day) and the per-demo-session sub-budget
+   ("visiondemo:<sessionTokenHash>:<date>", {"c": n, "last": ms},
+   5/session/day, keyed by the session-token SHA-256 hash, never
+   the token itself).) — all
    small values, pruned by the janitor. Secrets are stored only
    here, are never returned by any action (settings actions report
    only whether one is configured; the OAuth client ID — public by
@@ -358,7 +369,15 @@ export const loans = sqliteTable("loans", {
   lentAt: integer("lent_at", { mode: "timestamp_ms" }).notNull(),
   dueAt: integer("due_at", { mode: "timestamp_ms" }).notNull(),
   returnedAt: integer("returned_at", { mode: "timestamp_ms" }),
-});
+}, (t) => [
+  /* One active loan per piece (audit L5/H-NEW3, migration 0018):
+     a piece already out can't be lent twice. The partial unique
+     index is the hard guard behind lendItem's conditional insert —
+     it fires only while returned_at is null, so a returned piece
+     lends again freely. */
+  uniqueIndex("loans_one_active_per_piece").on(t.userId, t.itemId)
+    .where(sql`${t.returnedAt} is null`),
+]);
 
 /* No-Buy Challenge (migration 0011): one active challenge per user.
    Status flips to "completed" at read time once target_days have
@@ -385,7 +404,18 @@ export const resistedPurchases = sqliteTable("resisted_purchases", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (t) => [
+  /* Once per day per label (audit M4/H-NEW3, migration 0018): the
+     same temptation (label, case-insensitive) counts at most once
+     per UTC day per challenge. The expression unique index is the
+     hard guard behind logResistedPurchase's conditional insert —
+     it uses the same label/day test the action does. */
+  uniqueIndex("resisted_purchases_one_per_day").on(
+    t.challengeId,
+    sql`lower(trim(${t.label}))`,
+    sql`date(${t.createdAt} / 1000, 'unixepoch')`,
+  ),
+]);
 
 /* Event Runway Planner (migration 0011): a saved multi-day plan.
    days_json = [{ label, date, occasion, weatherLabel, itemIds }] —
