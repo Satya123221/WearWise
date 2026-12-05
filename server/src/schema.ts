@@ -9,9 +9,10 @@ export const profiles = sqliteTable("profiles", {
   /* Production auth (migration 0008): PBKDF2-HMAC-SHA256 password
      hash in the self-describing form "pbkdf2$iterations$salt$hash".
      Null for
-     accounts created before password auth existed — their first
-     password login claims the account by setting it — and always
-     null for the demo account. Plaintext passwords are never stored. */
+     accounts created before password auth existed — their password
+     is set only by claiming the account with the emailed claim code
+     (requestClaimCode + login, audit L3) — and always null for the
+     demo account. Plaintext passwords are never stored. */
   passwordHash: text("password_hash"),
   authProvider: text("auth_provider").notNull().default("password"), // password | demo | google
   /* Google sign-in (migration 0014): the Google account's subject id

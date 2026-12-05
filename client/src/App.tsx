@@ -11,7 +11,7 @@ import { api, getSessionToken, setSessionToken, type ApiResponse } from "./api";
 const FIELDS = actionFields<typeof Actions>();
 import { WearWiseProvider, useWearWise, useWearWiseOptional } from "./store/WearWiseProvider";
 import { actions as storeActions } from "./store/actions";
-import { storageService } from "./services/storageService";
+import { storageService, STORAGE_KEYS } from "./services/storageService";
 import { wardrobeService } from "./services/wardrobeService";
 import { aiService } from "./services/aiService";
 import { FEEDBACK_REASONS, RATING_TO_FEEDBACK } from "./models";
@@ -405,6 +405,36 @@ function Toast({ msg }: { msg: string | null }) {
   );
 }
 
+/* Cookie notice (audit L7): dismissible, and deliberately small —
+   no consent manager. The app sets no advertising or tracking
+   cookies; the only thing it keeps on the device is the sign-in
+   session token (stored in the browser's local storage, not a
+   cookie), so the notice says exactly that. Closing it accepts it,
+   and the dismissal is remembered on this browser via the storage
+   service (in-memory fallback when storage is blocked, so the
+   notice simply shows again next visit instead of breaking). */
+function CookieNotice({ onShowPrivacy }: { onShowPrivacy: () => void }) {
+  const [visible, setVisible] = useState(() => {
+    try { return safeStore.get(STORAGE_KEYS.cookieNotice) !== "dismissed"; } catch { return true; }
+  });
+  if (!visible) return null;
+  const dismiss = () => {
+    try { safeStore.set(STORAGE_KEYS.cookieNotice, "dismissed"); } catch { /* in-memory copy already kept */ }
+    setVisible(false);
+  };
+  return (
+    <div className="fixed inset-x-0 bottom-16 md:bottom-6 z-[70] px-4" role="region" aria-label="Cookie notice">
+      <div className="mx-auto flex max-w-2xl flex-col gap-3 rounded-3xl border p-4 shadow-2xl sm:flex-row sm:items-center" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
+        <p className="flex-1 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+          Vesh keeps you signed in with a session token stored in your browser — that is the only thing it keeps on your device. No advertising or tracking cookies. Closing this notice accepts it.{" "}
+          <button type="button" onClick={onShowPrivacy} className="font-semibold underline underline-offset-2" style={{ color: "var(--accent)" }}>Privacy Policy</button>
+        </p>
+        <button type="button" onClick={dismiss} className="btn-lift shrink-0 rounded-full px-5 py-2.5 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>Got it</button>
+      </div>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* Clothing visuals                                                    */
 /* ------------------------------------------------------------------ */
@@ -618,7 +648,7 @@ function GoogleLogo() {
   );
 }
 
-function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, registerStage, onVerify, verifyBusy, verifyError, onResendCode, resendBusy, onUnlockRequest, onUnlockRedeem, unlockBusy, unlockError, unlockStage, onShowLegal, onGoogle, googleConfigured, googleBusy }: {
+function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, onForgot, onReset, resetBusy, resetError, resetStage, registerStage, onVerify, verifyBusy, verifyError, onResendCode, resendBusy, onUnlockRequest, onUnlockRedeem, unlockBusy, unlockError, unlockStage, onClaimRequest, onClaimRedeem, claimBusy, claimError, claimStage, onShowLegal, onGoogle, googleConfigured, googleBusy }: {
   open: boolean; onClose: () => void;
   onLogin: (a: AuthSubmit) => void; onRegister: (a: AuthSubmit) => void; onDemo: () => void; busy: boolean; error: string | null;
   onForgot: (email: string) => void; onReset: (a: ResetSubmit) => void;
@@ -628,11 +658,13 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
   onResendCode: (email: string) => void; resendBusy: boolean;
   onUnlockRequest: (email: string) => void; onUnlockRedeem: (a: { email: string; code: string }) => void;
   unlockBusy: boolean; unlockError: string | null; unlockStage: "none" | "sent" | "done";
+  onClaimRequest: (email: string) => void; onClaimRedeem: (a: { email: string; code: string; password: string }) => void;
+  claimBusy: boolean; claimError: string | null; claimStage: "none" | "sent";
   onShowLegal: (page: "privacy" | "terms") => void;
   onGoogle: () => void; googleConfigured: boolean | null; googleBusy: boolean;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
-  const [view, setView] = useState<"auth" | "forgot" | "reset" | "verify" | "unlock">("auth");
+  const [view, setView] = useState<"auth" | "forgot" | "reset" | "verify" | "unlock" | "claim">("auth");
   const [name, setName] = useState("Satyajeet");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -640,6 +672,7 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
   const [newPassword, setNewPassword] = useState("");
   const [verifyCode, setVerifyCode] = useState("");
   const [unlockCode, setUnlockCode] = useState("");
+  const [claimCode, setClaimCode] = useState("");
   const [consent, setConsent] = useState(false);
   const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -707,6 +740,22 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
     setFormError(null);
     onUnlockRedeem({ email: email.trim(), code: unlockCode.trim() });
   };
+  /* Account claim (audit L3): request a code for a pre-auth account,
+     then redeem it with the password to set — the redeem call is a
+     login with the claim code, so a successful claim signs in. */
+  const submitClaimRequest = (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) { setFormError("Enter your account email first."); return; }
+    setFormError(null);
+    onClaimRequest(email.trim());
+  };
+  const submitClaimRedeem = (e: FormEvent) => {
+    e.preventDefault();
+    if (!claimCode.trim()) { setFormError("Enter the 6-digit code from your email."); return; }
+    if (password.length < 8) { setFormError("Choose a password of at least 8 characters."); return; }
+    setFormError(null);
+    onClaimRedeem({ email: email.trim(), code: claimCode.trim(), password });
+  };
   const tabCls = "btn-lift flex-1 rounded-full py-2 text-sm font-bold";
   const tabStyle = (active: boolean) => active
     ? { background: "var(--accent)", color: "var(--accent-ink)" }
@@ -718,7 +767,53 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
     <div className="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Log in to WearWise">
       <button type="button" aria-label="Close login" className="absolute inset-0 h-full w-full cursor-default" style={{ background: "rgba(4,4,6,.72)", backdropFilter: "blur(6px)" }} onClick={onClose} />
       <div className="anim-pop relative w-full max-w-md rounded-t-3xl sm:rounded-3xl border p-7" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
-        {view === "verify" ? (
+        {view === "claim" ? (
+          <>
+            <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Older account?</p>
+            <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>{claimStage === "sent" ? "Check your email." : "Claim your account."}</h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
+              {claimStage === "sent"
+                ? `If that email belongs to an account created before passwords existed, a 6-digit claim code is on its way there now. Enter it below with the password you want to set — the code expires in 10 minutes and works once, and only the inbox holder can claim the account.`
+                : "Signed in before passwords existed? Your account has no password yet, so a password can only be set after proving the email is yours: we'll email you a code, and entering it here sets your password and signs you in. Google-only and demo accounts can't be claimed this way."}
+            </p>
+            {claimStage === "sent" ? (
+              <form className="mt-5 grid gap-4" onSubmit={submitClaimRedeem}>
+                <div>
+                  <label htmlFor="claim-code" className={labelCls} style={{ color: "var(--dim)" }}>6-digit code</label>
+                  <input id="claim-code" {...FIELDS.redeemUnlockCode.code} inputMode="numeric" autoComplete="one-time-code" value={claimCode} onChange={(e) => setClaimCode(e.target.value)} placeholder="123456"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                <div>
+                  <label htmlFor="claim-password" className={labelCls} style={{ color: "var(--dim)" }}>Password to set</label>
+                  <input id="claim-password" {...FIELDS.login.password} type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="new-password" placeholder="At least 8 characters"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                {(claimError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{claimError ?? formError}</p> : null}
+                <button type="submit" disabled={claimBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                  {claimBusy ? "Claiming…" : "Set password & sign in"}
+                </button>
+                <button type="button" disabled={claimBusy} onClick={() => { if (!email.trim()) { setFormError("Enter your account email first."); return; } setFormError(null); onClaimRequest(email.trim()); }}
+                  className="btn-lift rounded-full border py-3 text-sm font-semibold disabled:opacity-50" style={{ borderColor: "var(--border)", color: "var(--text)" }}>
+                  Email me a new code
+                </button>
+              </form>
+            ) : (
+              <form className="mt-5 grid gap-4" onSubmit={submitClaimRequest}>
+                <div>
+                  <label htmlFor="claim-email" className={labelCls} style={{ color: "var(--dim)" }}>Email</label>
+                  <input id="claim-email" {...FIELDS.requestClaimCode.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com"
+                    className={inputCls} style={inputStyle} />
+                </div>
+                {(claimError ?? formError) ? <p className="text-sm" style={{ color: "var(--danger)" }} role="alert">{claimError ?? formError}</p> : null}
+                <button type="submit" disabled={claimBusy} className="btn-lift rounded-full py-3 text-sm font-bold disabled:opacity-50" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>
+                  {claimBusy ? "Sending…" : "Email me a claim code"}
+                </button>
+              </form>
+            )}
+            <button type="button" onClick={() => { setFormError(null); setView("auth"); }} className="btn-lift mt-4 w-full text-center text-sm font-semibold" style={{ color: "var(--accent)" }}>← Back to log in</button>
+          </>
+        ) : view === "verify" ? (
           <>
             <p className="text-[11px] font-bold tracking-[0.28em] uppercase" style={{ color: "var(--accent)" }}>Verify your email</p>
             <h2 className="font-display mt-2 text-3xl font-medium" style={{ color: "var(--text)" }}>Check your email.</h2>
@@ -845,7 +940,7 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
             <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--dim)" }}>
               {mode === "register"
                 ? "Create your account with a password. We'll email you a 6-digit code to verify your email — the account signs in once the code is entered. New accounts start with a wardrobe of real branded pieces — Nike, Levi’s, H&M, Allen Solly, Manyavar and more, at real prices — then make it yours."
-                : "Log in with your email and password. Signed in before passwords existed? Your first password login sets a password for your existing account and signs you in."}
+                : "Log in with your email and password. Signed in before passwords existed? Claim your account below — we'll email you a code to prove the email is yours before a password is set."}
             </p>
             {resetStage === "done" ? (
               <p className="mt-4 rounded-2xl border px-4 py-3 text-sm font-semibold" style={{ borderColor: "var(--sage)", color: "var(--sage)", background: "var(--surface-2)" }} role="status">
@@ -923,6 +1018,10 @@ function AuthModal({ open, onClose, onLogin, onRegister, onDemo, busy, error, on
                     className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
                     Registered but never got verified? Enter your code
                   </button>
+                  <button type="button" disabled={busy} onClick={() => { setFormError(null); setView("claim"); }}
+                    className="btn-lift text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                    Signed in before passwords existed? Claim your account
+                  </button>
                 </>
               ) : null}
               <button type="button" disabled={busy} onClick={onDemo}
@@ -965,7 +1064,7 @@ function authErrorMessage(e: unknown): string {
     "doesn't match or has expired", "Too many reset attempts", "account not deleted",
     "Google rejected that key", "Couldn't reach Google",
     "Google sign-in didn't work", "Google sign-in isn't set up yet", "Google sign-in was cancelled",
-    "doesn't look like a Google OAuth client ID", "The redirect URI must start with",
+    "signs in with Google", "doesn't look like a Google OAuth client ID", "The redirect URI must start with",
     "Paste the OAuth client secret", "Type your account email exactly",
     "Resend rejected that API key", "Couldn't reach Resend", "Resend answered in an unexpected way",
     "That From address doesn't parse", "Paste the Resend API key",
@@ -3062,6 +3161,10 @@ function BuySkip({ userId, go }: { userId: number; go: (v: View) => void }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["analyses", userId] }),
   });
   const sample = BUY_SAMPLES[sel] ?? BUY_SAMPLES[0]!;
+  /* Audit L6: the retailer link goes through the same http(s) guard
+     as every other product link — a non-web URL never becomes an
+     anchor href. */
+  const sampleLink = safeHttpUrl(sample.productUrl);
   const result: Analysis | undefined = analyze.data?.analysis;
 
   const runSample = (i: number) => {
@@ -3127,7 +3230,7 @@ function BuySkip({ userId, go }: { userId: number; go: (v: View) => void }) {
             <h2 className="font-display mt-1 text-2xl" style={{ color: "var(--text)" }}>{result?.productName ?? sample.name}</h2>
             <p className="mt-1.5"><PriceBlock price={result?.price ?? sample.price} mrp={result ? result.mrp : sample.mrp} big /></p>
             <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>{sample.style} · on {sample.retailer} · checked against your full wardrobe</p>
-            <a href={sample.productUrl} target="_blank" rel="noreferrer" className="mt-2 inline-block text-xs font-bold underline underline-offset-2" style={{ color: "var(--accent)" }}>See it on {sample.retailer} ↗</a>
+            {sampleLink ? <a href={sampleLink} target="_blank" rel="noreferrer" className="mt-2 inline-block text-xs font-bold underline underline-offset-2" style={{ color: "var(--accent)" }}>See it on {sample.retailer} ↗</a> : null}
           </div>
         </div>
 
@@ -3335,7 +3438,12 @@ function Shop({ userId, toast, go }: { userId: number; toast: (m: string) => voi
       </div>
       {products.isPending ? <p className="mt-10 text-sm" style={{ color: "var(--dim)" }}>Scoring real products against your wardrobe…</p> : (
         <div className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-          {list.map((prod: Product) => (
+          {list.map((prod: Product) => {
+            /* Audit L6: the retailer link goes through the same
+               http(s) guard as every other product link — a non-web
+               URL never becomes an anchor href. */
+            const prodLink = safeHttpUrl(prod.productUrl);
+            return (
             <article key={prod.id} className="card-lift overflow-hidden rounded-3xl border" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
               <div className="relative aspect-[4/3]">
                 {prod.imageKey && IMAGES[prod.imageKey] ? <img src={IMAGES[prod.imageKey]} alt={`${prod.brand} ${prod.name}`} className="h-full w-full object-cover" loading="lazy" />
@@ -3360,7 +3468,7 @@ function Shop({ userId, toast, go }: { userId: number; toast: (m: string) => voi
                   {shopLocked ? (
                     <button type="button" disabled aria-label={`View Product locked during No-Buy Challenge — ${prod.brand} ${prod.name}`} className="flex flex-1 items-center justify-center rounded-full py-2.5 text-sm font-bold" style={{ background: "var(--surface-2)", color: "var(--faint)", cursor: "not-allowed" }}>🔒 Locked — No-Buy</button>
                   ) : (
-                    <a href={prod.productUrl} target="_blank" rel="noreferrer" className="btn-lift flex flex-1 items-center justify-center rounded-full py-2.5 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>View Product ↗</a>
+                    prodLink ? <a href={prodLink} target="_blank" rel="noreferrer" className="btn-lift flex flex-1 items-center justify-center rounded-full py-2.5 text-sm font-bold" style={{ background: "var(--accent)", color: "var(--accent-ink)" }}>View Product ↗</a> : null
                   )}
                   <button type="button" aria-pressed={savedIds.has(prod.id)} onClick={() => { setSavedIds((s) => { const n = new Set(s); if (n.has(prod.id)) n.delete(prod.id); else n.add(prod.id); return n; }); toast(savedIds.has(prod.id) ? "Removed from your shortlist" : "Shortlisted ✦"); }}
                     className="btn-lift rounded-full border px-4 py-2.5 text-sm font-semibold" style={{ borderColor: "var(--border)", color: savedIds.has(prod.id) ? "var(--accent)" : "var(--text)" }}>
@@ -3369,7 +3477,8 @@ function Shop({ userId, toast, go }: { userId: number; toast: (m: string) => voi
                 </div>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
       {list.length === 0 && !products.isPending ? <p className="mt-10 text-sm" style={{ color: "var(--dim)" }}>No products from that brand in the shop right now — try another brand.</p> : null}
@@ -5402,7 +5511,7 @@ function GoogleSignInSettings({ userId, toast }: { userId: number; toast: (m: st
                 placeholder="https://vesh.in/" autoComplete="off"
                 className={inputCls} style={inputStyle} />
               <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--faint)" }}>
-                Google returns people to this app's own page after sign-in, so the redirect URI is the app's own home address — https://vesh.in/ for the public site. It must be registered word-for-word under “Authorized redirect URIs” in the Google Cloud Console, or Google refuses the sign-in. For safety, the server only accepts this app's own addresses (vesh.in, or localhost for local testing) — a redirect URI pointing anywhere else is refused. This page's address right now is {pageAddress}.
+                Google returns people to this app's own page after sign-in, so the redirect URI is the app's own home address — https://vesh-zef7.onrender.com/ for the live site (https://vesh.in/ once that domain is live). It must be registered word-for-word under “Authorized redirect URIs” in the Google Cloud Console, or Google refuses the sign-in. For safety, the server only accepts this app's own addresses (vesh.in, the live Render address vesh-zef7.onrender.com, or localhost for local testing) — a redirect URI pointing anywhere else is refused. This page's address right now is {pageAddress}.
               </p>
             </div>
           </div>
@@ -6062,6 +6171,10 @@ function PrivacyPolicyPage({ email, isPlaceholder }: { email: string; isPlacehol
         <p>We do not sell your personal data. We do not use it for advertising. We collect only what the features above need.</p>
       </LegalSection>
 
+      <LegalSection title="Cookies & browser storage">
+        <p>Vesh sets no advertising or tracking cookies. The only thing it keeps on your device is your <strong style={{ color: "var(--text)" }}>sign-in session</strong>: when you log in, the server gives your browser a random session token (stored in your browser's local storage, not a cookie) that identifies your signed-in session for 30 days, so you stay logged in when you come back. Signing out deletes it. A dismissible notice at the bottom of the screen tells you this the first time you visit — closing it accepts it, and the notice stays dismissed on that browser afterwards. If your browser blocks local storage, the app still works for that visit but you will need to log in again after a reload.</p>
+      </LegalSection>
+
       <LegalSection title="Who else processes your data">
         <p>We use a small number of service providers (Data Processors), each receiving only what its job needs:</p>
         <p><strong style={{ color: "var(--text)" }}>Google Gemini</strong> — when the AI scan is switched on by the app owner, a photo you upload for scanning is sent to Google's Gemini vision service so it can read the garment's category, colour, pattern, material, style, fit and season. Without that key, photos are not sent to Google at all — the scan is an on-device starting guess you review and edit.</p>
@@ -6088,7 +6201,7 @@ function PrivacyPolicyPage({ email, isPlaceholder }: { email: string; isPlacehol
 
       <LegalSection title="How long we keep data">
         <p>We keep your account and wardrobe data for as long as your account exists — and only for that long. The shorter-lived records have fixed retention periods, enforced automatically by a server-side cleanup that runs regularly:</p>
-        <p><strong style={{ color: "var(--text)" }}>One-time codes</strong> (email verification, password reset, account deletion, lockout unlock) — expire after <strong style={{ color: "var(--text)" }}>10 minutes</strong>, are deleted the moment they are used, and any left expired are purged by the cleanup.</p>
+        <p><strong style={{ color: "var(--text)" }}>One-time codes</strong> (email verification, password reset, account claim, account deletion, lockout unlock) — expire after <strong style={{ color: "var(--text)" }}>10 minutes</strong>, are deleted the moment they are used, and any left expired are purged by the cleanup.</p>
         <p><strong style={{ color: "var(--text)" }}>Sign-in sessions</strong> — last <strong style={{ color: "var(--text)" }}>30 days</strong>; expired sessions are purged by the cleanup. Google sign-in attempts in flight expire after 10 minutes and are purged the same way.</p>
         <p><strong style={{ color: "var(--text)" }}>Sign-in, reset and registration attempt records</strong> (the rate-limiting counters) — kept only while they can still affect a lockout: once the attempt window and any lock have passed, the cleanup deletes them.</p>
         <p><strong style={{ color: "var(--text)" }}>AI scan counters</strong> (the per-account daily photo-read budget) — kept for the day they count, then deleted; the last-scan timestamp is deleted once it is two days old.</p>
@@ -6288,6 +6401,24 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
     onSuccess: () => { setUnlockError(null); setUnlockStage("done"); setAuthError(null); },
     onError: (e) => setUnlockError(authErrorMessage(e)),
   });
+  /* Account claim (audit L3): a pre-auth account (no password hash)
+     can only set a password after proving it owns the email —
+     requestClaimCode emails a 6-digit code, and redeeming is a
+     login that carries the code, so a successful claim signs in
+     through the normal auth-success path. Same stage pattern as
+     unlock; errors get their own slot inside the claim views. */
+  const [claimStage, setClaimStage] = useState<"none" | "sent">("none");
+  const [claimError, setClaimError] = useState<string | null>(null);
+  const claimRequestMut = useMutation({
+    mutationFn: async (email: string) => await api.requestClaimCode({ email }),
+    onSuccess: () => { setClaimError(null); setClaimStage("sent"); },
+    onError: (e) => setClaimError(authErrorMessage(e)),
+  });
+  const claimRedeemMut = useMutation({
+    mutationFn: async (a: { email: string; code: string; password: string }) => await api.login({ email: a.email, password: a.password, claimCode: a.code }),
+    onSuccess: (d) => { setClaimStage("none"); setClaimError(null); handleAuthSuccess(d); },
+    onError: (e) => setClaimError(authErrorMessage(e)),
+  });
 
   /* Google sign-in (OAuth 2.0, server-side flow): the login screen
      asks the server whether a Google OAuth client is configured —
@@ -6469,6 +6600,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
               <li><button type="button" onClick={() => { setView("home"); setTimeout(() => document.querySelector("#how")?.scrollIntoView({ behavior: "smooth" }), 60); }} className="btn-lift font-medium" style={{ color: "var(--text)" }}>About</button></li>
               <li><button type="button" onClick={() => setView("privacy")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Privacy Policy</button></li>
               <li><button type="button" onClick={() => setView("terms")} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Terms of Service</button></li>
+              <li><a href={`mailto:${grievanceQ.data?.email ?? "grievance@vesh.in"}`} className="btn-lift font-medium" style={{ color: "var(--text)" }}>Contact the Grievance Officer</a>{grievanceQ.data?.isPlaceholder ? <span className="ml-2 text-xs" style={{ color: "var(--faint)" }}>(placeholder — real inbox coming)</span> : null}</li>
             </ul>
             <div className="mt-5 flex gap-2" aria-label="Social links">
               {[["Instagram", "◎"], ["X", "𝕏"], ["YouTube", "▷"]].map(([label, glyph]) => (
@@ -6500,12 +6632,14 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
       </nav>
 
       {user ? <AskWearWise userId={user.id} go={go} toast={toast} /> : null}
-      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); setRegisterStage("none"); setVerifyError(null); setUnlockError(null); setUnlockStage("none"); }} busy={loginMut.isPending || demoMut.isPending || registerMut.isPending} error={authError}
+      <AuthModal open={authOpen} onClose={() => { setAuthOpen(false); setAuthError(null); setResetError(null); setResetStage("none"); setRegisterStage("none"); setVerifyError(null); setUnlockError(null); setUnlockStage("none"); setClaimError(null); setClaimStage("none"); }} busy={loginMut.isPending || demoMut.isPending || registerMut.isPending} error={authError}
         onLogin={(a) => loginMut.mutate(a)} onRegister={(a) => registerMut.mutate(a)} onDemo={() => demoMut.mutate()}
         onForgot={(email) => forgotMut.mutate(email)} onReset={(a) => resetMut.mutate(a)}
         resetBusy={forgotMut.isPending || resetMut.isPending} resetError={resetError} resetStage={resetStage}
         onUnlockRequest={(email) => unlockRequestMut.mutate(email)} onUnlockRedeem={(a) => unlockRedeemMut.mutate(a)}
         unlockBusy={unlockRequestMut.isPending || unlockRedeemMut.isPending} unlockError={unlockError} unlockStage={unlockStage}
+        onClaimRequest={(email) => claimRequestMut.mutate(email)} onClaimRedeem={(a) => claimRedeemMut.mutate(a)}
+        claimBusy={claimRequestMut.isPending || claimRedeemMut.isPending} claimError={claimError} claimStage={claimStage}
         registerStage={registerStage}
         onVerify={(a) => verifyMut.mutate(a)} verifyBusy={verifyMut.isPending} verifyError={verifyError}
         onResendCode={(email) => resendCodeMut.mutate(email)} resendBusy={resendCodeMut.isPending}
@@ -6513,6 +6647,7 @@ function AppShell({ user, setUser }: { user: SessionUser | null; setUser: (u: Se
         onGoogle={() => googleStartMut.mutate()} googleConfigured={googleStatus.data?.configured ?? null}
         googleBusy={googleStartMut.isPending || googleCallbackMut.isPending} />
       <Toast msg={toastMsg} />
+      <CookieNotice onShowPrivacy={() => setView("privacy")} />
     </div>
   );
 }
@@ -6529,9 +6664,9 @@ export function App() {
   /* Revalidate the saved sign-in against the server session on load.
      A saved profile alone is no longer enough: without a live session
      token the sign-in is dropped (accounts saved by the old name +
-     email login log in once with a password, which claims them), and
-     an expired/revoked token signs the user out cleanly instead of
-     leaving a shell that fails on every action. */
+     email login claim with an emailed code, then sign in with a
+     password), and an expired/revoked token signs the user out
+     cleanly instead of leaving a shell that fails on every action. */
   useEffect(() => {
     const token = getSessionToken();
     if (!token) {

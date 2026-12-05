@@ -47,4 +47,8 @@ export const STORAGE_KEYS = {
   theme: "ww-theme",
   preferences: "ww-preferences",
   uiState: "ww-ui",
+  /* Audit L7: the cookie-notice dismissal — "dismissed" once the
+     user has closed the notice, so it stays dismissed on this
+     browser afterwards. */
+  cookieNotice: "ww-cookie-notice",
 } as const;
