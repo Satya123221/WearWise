@@ -227,6 +227,17 @@ const productUrlArg = z.string().trim().max(600).refine(
   { message: "Product link must be a web address starting with http:// or https:// — other link types (javascript:, data:, bare text) aren't allowed." },
 );
 
+/* Colour hex (audit L6): a wardrobe colour is a #RGB or #RRGGBB hex
+   value — the only forms the client ever sends (colour picker,
+   pixel scan, scan taxonomy) and the only forms the colour tile
+   renders. Anything else (a colour name, a CSS expression, an
+   over-long string) is refused at the schema, in addItem and
+   updateItem alike. */
+const colorHexArg = z.string().trim().max(10).refine(
+  (v) => /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(v),
+  { message: "Colour must be a hex value like #24365e." },
+);
+
 /* Same-day wear dedup (audit M4): a piece's wear counts at most
    once per UTC day, however many times it's logged. lastWornAt is
    the record every wear path already maintains, so "worn today" is
@@ -1811,11 +1822,19 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
   const iterations = Number(parts[1]);
   if (!Number.isInteger(iterations) || iterations < 1 || iterations > 10_000_000) return false;
   let expected: Uint8Array;
+  let salt: Uint8Array;
   try {
     expected = b64ToBytes(parts[3]!);
+    /* Audit L6: the salt decode used to sit outside this try, so a
+       stored hash with a malformed salt threw (b64 decode) instead
+       of failing closed like every other malformed hash. Both
+       decodes are now inside the try, and any failure returns
+       false — a bad stored hash is a wrong password, never a
+       crash. */
+    salt = b64ToBytes(parts[2]!);
   } catch { return false; }
   if (expected.length === 0) return false;
-  const actual = await derivePasswordBits(password, b64ToBytes(parts[2]!), iterations);
+  const actual = await derivePasswordBits(password, salt, iterations);
   if (actual.length !== expected.length) return false;
   let diff = 0;
   for (let i = 0; i < actual.length; i++) diff |= actual[i]! ^ expected[i]!;
@@ -2053,12 +2072,17 @@ async function logConfigChange(db: Db, actor: { id: number; email: string }, cha
   });
 }
 
-/* Google OAuth redirect-URI allowlist (audit C1): the redirect URI
-   is part of the app's sign-in security — a foreign URI would let a
-   swapped OAuth client send verified identities somewhere else. Only
-   this app's own addresses are accepted: the production site
-   (vesh.in and its subdomains, https) and local development
-   (localhost / 127.0.0.1, any port). Anything else is refused. */
+/* Google OAuth redirect-URI allowlist (audit C1, extended for the
+   live Render host — audit L, item 6): the redirect URI is part of
+   the app's sign-in security — a foreign URI would let a swapped
+   OAuth client send verified identities somewhere else. Only this
+   app's own addresses are accepted: the production site (vesh.in
+   and its subdomains, https), the live Render host (the exact host
+   vesh-zef7.onrender.com, https — Render assigns one fixed
+   subdomain per service, so the exact host is allowlisted, NOT
+   *.onrender.com, which anyone can claim a service under) and
+   local development (localhost / 127.0.0.1, any port). Anything
+   else is refused. */
 function isAllowedRedirectUri(raw: string): boolean {
   let url: URL;
   try { url = new URL(raw); } catch { return false; }
@@ -2066,6 +2090,7 @@ function isAllowedRedirectUri(raw: string): boolean {
     return url.protocol === "http:" || url.protocol === "https:";
   }
   if (url.protocol !== "https:") return false;
+  if (url.hostname === "vesh-zef7.onrender.com") return true;
   return url.hostname === "vesh.in" || url.hostname.endsWith(".vesh.in");
 }
 
@@ -2146,6 +2171,9 @@ const RESET_REQ_MAX_PER_HOUR = 5;
    the same 5-per-hour window cap as reset/unlock requests. */
 const VERIFY_REQ_MAX_PER_HOUR = 5;
 const DELETE_CODE_REQ_MAX_PER_HOUR = 5;
+/* Audit L3: the account-claim code mints get the same 5-per-hour
+   window cap as every other code email. */
+const CLAIM_REQ_MAX_PER_HOUR = 5;
 const GOOGLE_AUTH_STARTS_MAX_PER_HOUR = 30;
 const VISION_DAILY_CAP = 20;
 const VISION_COOLDOWN_MS = 15_000;
@@ -2607,10 +2635,13 @@ function codeMatches(givenHash: string, storedHash: string): boolean {
 /* ?code=…&state=…. The client hands both to googleSignIn, which       */
 /* consumes the state, exchanges the code at Google's token endpoint   */
 /* with the server-side client secret, and verifies the returned ID    */
-/* token WITH GOOGLE (the tokeninfo endpoint validates the signature   */
-/* and expiry; this server then checks audience, issuer, verified      */
-/* email and the nonce itself). The email and name used for sign-in    */
-/* come only from that verified token — never from the client.         */
+/* token WITHOUT sending it to Google: the RS256 signature is checked  */
+/* locally against Google's published keys (JWKS), and this server     */
+/* then checks audience, issuer, expiry, verified email and the nonce  */
+/* itself — the token never enters a URL, so it can't leak into logs   */
+/* or referrers the way the old tokeninfo query-string call could.     */
+/* The email and name used for sign-in come only from that verified    */
+/* token — never from the client.                                      */
 /*                                                                     */
 /* Credentials live in app_settings (Profile → Google Sign-In          */
 /* Settings): the client ID (public by design in OAuth — the one       */
@@ -2724,10 +2755,10 @@ async function probeResendKey(apiKey: string): Promise<"ok" | "invalid" | "unrea
   }
 }
 
-/* The four kinds of 6-digit code email the app sends. All share the
+/* The five kinds of 6-digit code email the app sends. All share the
    reset machinery's rules (10-minute, single-use codes) and delivery
    channels; only the copy differs. */
-type CodePurpose = "reset" | "verify" | "delete" | "unlock";
+type CodePurpose = "reset" | "verify" | "delete" | "unlock" | "claim";
 
 function codeEmailCopy(purpose: CodePurpose, name: string, code: string): { subject: string; lines: string[] } {
   if (purpose === "unlock") {
@@ -2773,6 +2804,22 @@ function codeEmailCopy(purpose: CodePurpose, name: string, code: string): { subj
         "Enter this code in the Vesh app within 10 minutes to verify your email and finish creating your account. The code works once.",
         "",
         "If you didn't create a Vesh account, you can ignore this email — no account can be used until this code is entered.",
+        "",
+        "— Vesh",
+      ],
+    };
+  }
+  if (purpose === "claim") {
+    return {
+      subject: "Your Vesh account claim code",
+      lines: [
+        `Hi ${name},`,
+        "",
+        `Your Vesh account claim code is: ${code}`,
+        "",
+        "Enter this code in the Vesh app within 10 minutes to prove this email is yours and set a password on your older account. The code works once.",
+        "",
+        "If you didn't ask to claim this account, ignore this email — no password can be set without the code, and your account is unchanged.",
         "",
         "— Vesh",
       ],
@@ -2844,7 +2891,7 @@ async function deliverCodeEmail(
 ): Promise<string> {
   if (typeof ctx.agent?.spawnTask === "function") {
     const copy = codeEmailCopy(args.purpose, args.name, args.code);
-    const taskLabel = args.purpose === "verify" ? "email-verification" : args.purpose === "delete" ? "account-deletion" : args.purpose === "unlock" ? "account-unlock" : "password-reset";
+    const taskLabel = args.purpose === "verify" ? "email-verification" : args.purpose === "delete" ? "account-deletion" : args.purpose === "unlock" ? "account-unlock" : args.purpose === "claim" ? "account-claim" : "password-reset";
     try {
       const task = await ctx.agent.spawnTask(
         [
@@ -2929,34 +2976,145 @@ async function completeGoogleSignIn(
   return { profile, seeded: true };
 }
 
-/* Verifies a Google ID token with Google and returns the identity
-   claims this app trusts. The tokeninfo endpoint validates the
-   token's signature and expiry against Google's own keys; on top of
-   that this checks the audience (must be THIS app's OAuth client),
-   the issuer, that the email is Google-verified, and the nonce
-   minted by startGoogleAuth. Returns null for anything invalid,
-   expired, forged or meant for another app — the caller turns every
-   one of those into the same generic refusal. */
-async function verifyGoogleIdToken(
-  idToken: string,
-  config: GoogleOAuthConfig,
-  expectedNonce: string,
-): Promise<{ email: string; name: string; sub: string } | null> {
+/* Google's published ID-token signing keys (OpenID Connect JWKS):
+   fetched from Google and cached in memory for an hour; a token
+   whose kid isn't in the cache triggers one refetch, so a key
+   rotation is picked up without waiting out the hour. The keys are
+   PUBLIC by design — they only ever verify a signature, never mint
+   one — and the cache is in-memory only, so a restart starts cold.
+   Only the fields this verification reads are kept. */
+type GoogleSigningKey = {
+  kty: string;
+  kid?: string;
+  alg?: string;
+  use?: string;
+  n?: string;
+  e?: string;
+};
+const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_JWKS_CACHE_TTL_MS = 60 * 60_000;
+let googleJwksCache: { keys: GoogleSigningKey[]; fetchedAt: number } | null = null;
+
+/* Fetches Google's current signing keys, or null when they can't be
+   fetched or parsed. forceRefresh skips a warm cache (unknown kid).
+   A failed fetch returns null — never stale keys — so the caller
+   refuses the sign-in instead of trusting a token it can't check
+   (fail closed, audit L1). */
+async function fetchGoogleJwks(forceRefresh: boolean): Promise<GoogleSigningKey[] | null> {
+  if (!forceRefresh && googleJwksCache && now() - googleJwksCache.fetchedAt < GOOGLE_JWKS_CACHE_TTL_MS) {
+    return googleJwksCache.keys;
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8_000);
-  let claims: Record<string, unknown> | null = null;
   try {
-    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
-      signal: ctrl.signal,
-    });
+    const res = await fetch(GOOGLE_JWKS_URL, { signal: ctrl.signal });
     if (res.status !== 200) return null;
-    claims = (await res.json()) as Record<string, unknown>;
+    const body = (await res.json()) as { keys?: unknown };
+    if (!Array.isArray(body.keys)) return null;
+    const keys = body.keys.filter((k): k is GoogleSigningKey =>
+      typeof k === "object" && k !== null && typeof (k as { kty?: unknown }).kty === "string");
+    googleJwksCache = { keys, fetchedAt: now() };
+    return keys;
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
-  if (!claims) return null;
+}
+
+/* base64url (JWT encoding) → standard base64 for atob. Null for
+   segments with characters outside the base64url alphabet — never
+   guess at a malformed token. */
+function b64urlToB64(segment: string): string | null {
+  if (!/^[A-Za-z0-9_-]*$/.test(segment)) return null;
+  const b64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+  return b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+}
+
+/* base64url segment → raw bytes (for the JWT signature). */
+function b64urlToBytes(segment: string): Uint8Array | null {
+  const b64 = b64urlToB64(segment);
+  if (b64 === null) return null;
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+/* Verifies a Google ID token WITHOUT sending it anywhere: the RS256
+   signature is checked locally against Google's published keys
+   (JWKS), and only then are the claims trusted — the audience (must
+   be THIS app's OAuth client), the issuer, expiry, verified email
+   and the nonce minted by startGoogleAuth. The token never enters a
+   URL, so it can't leak into logs or referrers the way the old
+   tokeninfo query-string call did (audit L1 — that call is gone).
+   Returns null for anything invalid, expired, forged or meant for
+   another app — the caller turns every one of those into the same
+   generic refusal. */
+async function verifyGoogleIdToken(
+  idToken: string,
+  config: GoogleOAuthConfig,
+  expectedNonce: string,
+): Promise<{ email: string; name: string; sub: string } | null> {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
+  /* Header and payload first: only RS256 tokens are even attempted
+     — anything else is refused before a key is fetched. The claims
+     are parsed here but NOT trusted yet; they are only read after
+     the signature below checks out. */
+  const headerStd = b64urlToB64(headerB64);
+  const payloadStd = b64urlToB64(payloadB64);
+  if (headerStd === null || payloadStd === null) return null;
+  let headerRaw: unknown;
+  let claimsRaw: unknown;
+  try {
+    headerRaw = JSON.parse(atob(headerStd)) as unknown;
+    claimsRaw = JSON.parse(atob(payloadStd)) as unknown;
+  } catch {
+    return null;
+  }
+  if (typeof headerRaw !== "object" || headerRaw === null) return null;
+  if (typeof claimsRaw !== "object" || claimsRaw === null) return null;
+  const header = headerRaw as { alg?: unknown; kid?: unknown };
+  const claims = claimsRaw as Record<string, unknown>;
+  if (header.alg !== "RS256") return null;
+  const kid = typeof header.kid === "string" && header.kid ? header.kid : "";
+  if (!kid) return null;
+  const signature = b64urlToBytes(signatureB64);
+  if (!signature) return null;
+  /* Find the key for this kid, refetching once when the cached set
+     doesn't have it (key rotation). A fetch that fails refuses the
+     sign-in — no fallback to trusting the token unverified. */
+  let keys = await fetchGoogleJwks(false);
+  let jwk = keys?.find((k) => k.kid === kid) ?? null;
+  if (!jwk && keys !== null) {
+    keys = await fetchGoogleJwks(true);
+    jwk = keys?.find((k) => k.kid === kid) ?? null;
+  }
+  if (!jwk) return null;
+  /* The key must be an RSA signing key for RS256 — a key of any
+     other kind is refused, never attempted. */
+  if (jwk.kty !== "RSA" || (typeof jwk.alg === "string" && jwk.alg !== "RS256")) return null;
+  let signatureOk = false;
+  try {
+    const key = await crypto.subtle.importKey(
+      "jwk", jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false, ["verify"],
+    );
+    signatureOk = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5", key, signature, textEncoder.encode(`${headerB64}.${payloadB64}`),
+    );
+  } catch {
+    return null;
+  }
+  if (!signatureOk) return null;
+  /* The signature checks out — only now are the claims trusted. */
   const aud = typeof claims.aud === "string" ? claims.aud : "";
   const iss = typeof claims.iss === "string" ? claims.iss : "";
   const sub = typeof claims.sub === "string" ? claims.sub : "";
@@ -2966,19 +3124,9 @@ async function verifyGoogleIdToken(
   if (iss !== "accounts.google.com" && iss !== "https://accounts.google.com") return null;
   if (!sub || !emailRaw || !Number.isFinite(exp) || exp * 1000 <= now()) return null;
   if (claims.email_verified !== true && claims.email_verified !== "true") return null;
-  /* The nonce binds this token to the flow startGoogleAuth began.
-     tokeninfo echoes the token's claims; when it omits the nonce,
-     read it from the (already Google-validated) token payload. */
-  let nonce = typeof claims.nonce === "string" ? claims.nonce : "";
-  if (!nonce) {
-    try {
-      const payloadPart = idToken.split(".")[1] ?? "";
-      const b64 = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
-      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-      const payload = JSON.parse(atob(padded)) as Record<string, unknown>;
-      nonce = typeof payload.nonce === "string" ? payload.nonce : "";
-    } catch { nonce = ""; }
-  }
+  /* The nonce binds this token to the flow startGoogleAuth began —
+     read from the (now signature-verified) payload itself. */
+  const nonce = typeof claims.nonce === "string" ? claims.nonce : "";
   if (!nonce || nonce !== expectedNonce) return null;
   return {
     email: emailRaw.trim().toLowerCase(),
@@ -3281,11 +3429,56 @@ export const Actions = {
     },
   }),
 
+  requestClaimCode: defineAction({
+    privileged: SECRET_PRIVILEGED,
+    description: "Account claim (audit L3), step 1: if a pre-auth account — created before password auth existed, so it has no stored password hash — exists for the email, emails a 6-digit claim code through the same channel as registration (agent Gmail on the hosted app, Resend on standalone when configured). The response is always the same generic success, so it never reveals whether an account exists or whether it still needs claiming. A code sent less than a minute ago — or one still valid — is not re-sent; minting is throttled like reset requests: at most 5 fresh codes per email per rolling hour. Google-only and demo accounts can never be claimed this way (their sign-in has no password to set), and neither can an account that already has a password.",
+    request: z.object({ email: z.string().email().max(120) }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      const profileRows = await db.select().from(schema.profiles)
+        .where(eq(schema.profiles.email, email)).limit(1);
+      const profile = profileRows[0];
+      /* Only a hash-less pre-auth account can be claimed. A password
+         account has nothing to claim, a Google-only account must
+         never gain a password through an emailed code (the same
+         rule requestPasswordReset enforces), and the demo account
+         is passwordless by design. Unknown emails get the identical
+         silent success — nothing distinguishes the cases. */
+      if (profile && !profile.passwordHash && profile.authProvider !== "google"
+        && profile.authProvider !== "demo" && email !== DEMO_EMAIL) {
+        const codeRows = await db.select().from(schema.emailVerifications)
+          .where(eq(schema.emailVerifications.email, email)).limit(1);
+        const tooSoon = Boolean(codeRows[0] && now() - codeRows[0].createdAt.getTime() < 60_000);
+        /* A live code is never re-minted (audit H2, same rule as
+           reset/unlock/verify): the holder already has a working
+           code, so re-requesting can't kill it or spam the inbox. */
+        const liveCode = Boolean(codeRows[0] && codeRows[0].expiresAt.getTime() > now());
+        const reqKey = `claimreq:${email}`;
+        if (!tooSoon && !liveCode
+          && (await claimWindowCount(db, reqKey, HOUR_MS, CLAIM_REQ_MAX_PER_HOUR))) {
+          const code = await mintCode(db, schema.emailVerifications, email);
+          const delivery = await deliverCodeEmail(ctx, db, {
+            to: email, name: profile.name, code, purpose: "claim",
+          });
+          await db.update(schema.emailVerifications).set({ delivery })
+            .where(eq(schema.emailVerifications.email, email));
+        }
+      }
+      return { ok: true };
+    },
+  }),
+
   login: defineAction({
-    description: "Signs in with email + password and returns the profile plus a fresh server session token. Accounts created before password auth existed (no stored hash) are claimed by setting the password on first password login. Rate-limited per email (issue 10): 5 failures within 15 minutes locks the email for 15 minutes, the lock is checked before the password is verified, and credential errors never reveal whether the account exists.",
+    description: "Signs in with email + password and returns the profile plus a fresh server session token. Accounts created before password auth existed (no stored hash) can only be claimed with the 6-digit code emailed by requestClaimCode — setting a password at first login without that proof (audit L3) is refused exactly like a wrong password. Rate-limited per email (issue 10): 5 failures within 15 minutes locks the email for 15 minutes, the lock is checked before the password is verified, and credential errors never reveal whether the account exists.",
     request: z.object({
       email: z.string().email().max(120),
       password: z.string().min(1).max(200),
+      /* Audit L3: the claim code for a hash-less pre-auth account.
+         Optional so normal password logins pass nothing — only the
+         claim branch reads it. */
+      claimCode: z.string().min(1).max(12).optional(),
     }),
     response: authResponse,
     async handler(ctx, args) {
@@ -3330,16 +3523,36 @@ export const Actions = {
       let claimed = false;
       if (!profile.passwordHash) {
         /* Pre-auth account (created under name + email demo sign-in):
-           the first password login claims it by setting the password.
-           Passwords shorter than the register minimum can't claim —
-           and a failed claim counts toward the lockout like any
-           other failed sign-in. */
-        if (args.password.length < 8) {
+           it has no password yet, so a password may only be set on
+           proof of email ownership (audit L3) — the 6-digit claim
+           code emailed by requestClaimCode, redeemed here. The old
+           code let anyone who knew the email choose the password
+           at first login with no proof at all. A missing, wrong or
+           expired code fails exactly like a wrong password (same
+           message, same lockout count), so the refusal never
+           reveals whether the account exists or is claimable — and
+           the legitimate owner still claims it the same way, with
+           the code from their own inbox. */
+        if (args.password.length < 8 || !args.claimCode) {
           await recordLoginFailure(db, email);
-          throw new Error("This account predates passwords — set a password of at least 8 characters to claim it and sign in.");
+          throw new Error(LOGIN_FAILED_MESSAGE);
         }
+        const codeRows = await db.select().from(schema.emailVerifications)
+          .where(eq(schema.emailVerifications.email, email)).limit(1);
+        const codeRow = codeRows[0];
+        if (!codeRow || codeRow.expiresAt.getTime() <= now()
+          || !codeMatches(await sha256Hex(args.claimCode.trim()), codeRow.codeHash)) {
+          await recordLoginFailure(db, email);
+          throw new Error(LOGIN_FAILED_MESSAGE);
+        }
+        /* Proof accepted: the code is single-use, the password is
+           set, and the code proves the inbox — so the account is
+           verified at the same time (pre-auth rows predate the
+           verification flag, but a code redemption is the same
+           proof verifyEmail accepts). */
+        await db.delete(schema.emailVerifications).where(eq(schema.emailVerifications.email, email));
         await db.update(schema.profiles)
-          .set({ passwordHash: await hashPassword(args.password) })
+          .set({ passwordHash: await hashPassword(args.password), emailVerified: 1 })
           .where(eq(schema.profiles.id, profile.id));
         claimed = true;
       } else if (!(await verifyPassword(args.password, profile.passwordHash))) {
@@ -3618,7 +3831,7 @@ export const Actions = {
 
   googleSignIn: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token with Google (audience, issuer, expiry, verified email and nonce are all checked), then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message. Failures count against a bucket keyed by the presented state (audit H3), never a global bucket — forged callbacks can no longer lock Google sign-in for everyone.",
+    description: "Completes Google sign-in: consumes the single-use state, exchanges the authorization code for tokens at Google using the server-side client secret, verifies the ID token's RS256 signature against Google's published keys (JWKS — the token itself is never sent to Google) and checks audience, issuer, expiry, verified email and nonce, then signs into the account for that verified email — creating and seeding a Google account for a new email, or linking Google to an existing password account for the same verified email — and returns a normal 30-day server session. Every failure (bad state, bad/forged/expired token, demo email, locked email) returns the same generic message. Failures count against a bucket keyed by the presented state (audit H3), never a global bucket — forged callbacks can no longer lock Google sign-in for everyone.",
     request: z.object({
       code: z.string().min(1).max(4096),
       state: z.string().min(1).max(200),
@@ -3758,7 +3971,7 @@ export const Actions = {
 
   saveGoogleSettings: defineAction({
     privileged: SECRET_PRIVILEGED,
-    description: "Google Sign-In settings (owner-only, password re-confirmed, audit-logged): saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). The redirect URI must be one of this app's own addresses (vesh.in or localhost) — anything else is refused. All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all. The secret save fails closed (audit M2 follow-up): if the encryption service is unavailable while a key is configured, nothing at all is saved; if no encryption key is configured, the secret is stored as plain text and the response says so (storedUnencrypted:true).",
+    description: "Google Sign-In settings (owner-only, password re-confirmed, audit-logged): saves the Google OAuth client ID, client secret and redirect URI server-side (app_settings). The redirect URI must be one of this app's own addresses (vesh.in, the live Render host vesh-zef7.onrender.com, or localhost) — anything else is refused. All three are required to enable Google sign-in; re-saving with the secret left blank keeps the secret already stored. Nothing saved here is ever returned in full — the secret least of all. The secret save fails closed (audit M2 follow-up): if the encryption service is unavailable while a key is configured, nothing at all is saved; if no encryption key is configured, the secret is stored as plain text and the response says so (storedUnencrypted:true).",
     request: z.object({
       ...authFields,
       password: z.string().min(1).max(200),
@@ -3776,7 +3989,7 @@ export const Actions = {
       }
       const redirectUri = args.redirectUri.trim();
       if (!isAllowedRedirectUri(redirectUri)) {
-        throw new Error("That redirect URI isn't one of this app's own addresses — only the app's own site (vesh.in) or localhost can be saved, so a swapped OAuth client can't send sign-ins somewhere else. Nothing was saved.");
+        throw new Error("That redirect URI isn't one of this app's own addresses — only the app's own site (vesh.in), the live Render address (vesh-zef7.onrender.com) or localhost can be saved, so a swapped OAuth client can't send sign-ins somewhere else. Nothing was saved.");
       }
       const newSecret = args.clientSecret?.trim() ?? "";
       const existingSecret = await getSecretSetting(ctx, db, GOOGLE_CLIENT_SECRET_SETTING);
@@ -3989,7 +4202,7 @@ export const Actions = {
   }),
 
   resetPassword: defineAction({
-    description: "Password reset, step 2: redeems a reset code — sets the account's new PBKDF2 password hash, deletes the code (single-use), clears the reset/login attempt counters and ends every existing session for the account. Wrong, expired or unknown codes all fail with the same generic message and count toward the reset lockout (5 failures in 15 minutes locks reset attempts for 15 minutes).",
+    description: "Password reset, step 2: redeems a reset code — sets the account's new PBKDF2 password hash, deletes the code (single-use), clears the reset/login attempt counters and ends every existing session for the account. Wrong, expired or unknown codes all fail with the same generic message and count toward the reset lockout (5 failures in 15 minutes locks reset attempts for 15 minutes). Google-only accounts (no password hash) are refused with a plain explanation once the code is proven, instead of gaining a password (audit L2).",
     request: z.object({
       email: z.string().email().max(120),
       code: z.string().min(1).max(12),
@@ -4022,6 +4235,20 @@ export const Actions = {
         diff |= givenHash.charCodeAt(i) ^ reset.codeHash.charCodeAt(i);
       }
       if (diff !== 0) return fail();
+      /* Google-only accounts have no password to reset (audit L2):
+         the code above was already proven, so the caller holds the
+         inbox and the refusal can say so plainly instead of the
+         generic failure. Checked AFTER the code deliberately: before
+         it, this would turn resetPassword into an oracle telling
+         anyone who knows an email whether it is a Google-only
+         account. (Step 1 already refuses to mint a code for
+         Google-only accounts, so in the normal flow this is defence
+         in depth — a stale code row can never bolt a password onto
+         a Google-only account. A password account that later linked
+         Google keeps its hash and resets normally.) */
+      if (profile.authProvider === "google" && !profile.passwordHash) {
+        throw new Error("This account signs in with Google, so there's no password to reset — sign in with Google instead.");
+      }
       /* Success: new hash in, code + counters out, and every existing
          session ends — a password reset signs the account out
          everywhere, so the new password is the only way back in. */
@@ -4386,7 +4613,7 @@ export const Actions = {
       category: z.string().min(1).max(40),
       slot: z.string().min(1).max(20),
       color: z.string().min(1).max(30),
-      colorHex: z.string().max(10).default("#888888"),
+      colorHex: colorHexArg.default("#888888"),
       pattern: z.string().max(30).default("Solid"),
       material: z.string().max(40).default("Cotton"),
       style: z.string().max(30).default("Casual"),
@@ -4397,7 +4624,12 @@ export const Actions = {
       price: z.number().min(0).max(1_000_000).default(0),
       mrp: z.number().min(0).max(1_000_000).nullable().default(null),
       favorite: z.boolean().default(false),
-      imageKey: z.string().nullable().default(null),
+      /* Audit L6: imageKey used to be uncapped — a client could store
+         an arbitrarily long string on the row (and the client looks
+         it up in a fixed image map, so anything over a short key is
+         meaningless). The real keys are stock-image names a few
+         characters long; 120 leaves ample room. */
+      imageKey: z.string().max(120).nullable().default(null),
       /* The user's own uploaded photo (downscaled client-side), stored
          with the item so it stays in the wardrobe. Validated by magic
          bytes server-side; null = no photo uploaded (sample garment). */
@@ -4486,7 +4718,7 @@ export const Actions = {
       category: z.string().min(1).max(40).optional(),
       slot: z.string().min(1).max(20).optional(),
       color: z.string().min(1).max(30).optional(),
-      colorHex: z.string().max(10).optional(),
+      colorHex: colorHexArg.optional(),
       pattern: z.string().max(30).optional(),
       material: z.string().max(40).optional(),
       style: z.string().max(30).optional(),
@@ -4525,17 +4757,34 @@ export const Actions = {
       if (args.price !== undefined) patch.price = args.price;
       if (args.mrp !== undefined) patch.mrp = args.mrp && args.mrp > 0 ? args.mrp : null;
       if (args.favorite !== undefined) patch.favorite = args.favorite ? 1 : 0;
-      let oldPhotoKey: string | null = null;
-      if (args.photo !== undefined) {
-        const existing = await db.select({ photoBlobKey: schema.wardrobeItems.photoBlobKey })
-          .from(schema.wardrobeItems)
-          .where(and(eq(schema.wardrobeItems.id, args.itemId), eq(schema.wardrobeItems.userId, userId)))
-          .limit(1);
-        oldPhotoKey = existing[0]?.photoBlobKey ?? null;
-        patch.photoBlobKey = args.photo ? await storePhoto(ctx, userId, args.photo) : null;
+      /* Honest failure (audit L6): the item must belong to the caller
+         BEFORE anything is stored. The old code updated blindly and
+         answered ok:true even when no row matched, and a replacement
+         photo stored for that no-op update was left orphaned in blob
+         storage with nothing pointing at it. */
+      const existing = await db.select({ photoBlobKey: schema.wardrobeItems.photoBlobKey })
+        .from(schema.wardrobeItems)
+        .where(and(eq(schema.wardrobeItems.id, args.itemId), eq(schema.wardrobeItems.userId, userId)))
+        .limit(1);
+      if (!existing[0]) {
+        throw new Error("That piece isn't in your wardrobe — it may have been removed already.");
       }
-      await db.update(schema.wardrobeItems).set(patch)
-        .where(and(eq(schema.wardrobeItems.id, args.itemId), eq(schema.wardrobeItems.userId, userId)));
+      const oldPhotoKey = existing[0].photoBlobKey ?? null;
+      let newPhotoKey: string | null = null;
+      if (args.photo !== undefined) {
+        newPhotoKey = args.photo ? await storePhoto(ctx, userId, args.photo) : null;
+        patch.photoBlobKey = newPhotoKey;
+      }
+      const updated = await db.update(schema.wardrobeItems).set(patch)
+        .where(and(eq(schema.wardrobeItems.id, args.itemId), eq(schema.wardrobeItems.userId, userId)))
+        .returning({ id: schema.wardrobeItems.id });
+      if (updated.length === 0) {
+        /* The row vanished between the check and the update: the
+           just-stored replacement photo is removed again, and the
+           caller hears the failure instead of a silent success. */
+        await deletePhotoBlob(ctx, newPhotoKey);
+        throw new Error("That piece isn't in your wardrobe — it may have been removed already.");
+      }
       if (args.photo !== undefined && oldPhotoKey && oldPhotoKey !== patch.photoBlobKey) {
         await deletePhotoBlob(ctx, oldPhotoKey);
       }
@@ -5867,7 +6116,7 @@ export const Actions = {
   /* ---------------- Unique features (Repeat Radar et al.) ----------- */
 
   logWear: defineAction({
-    description: "Repeat Radar: logs an outfit as worn today with its social context (occasion, audience, location), bumps the pieces' wear counts, and reports whether that audience has already seen this look. Same-day dedup (audit M4): a piece already counted as worn today keeps its counts — the wear log row is still recorded (the social context is real), but wornCount / wearsSinceWash do not move twice in one day.",
+    description: "Repeat Radar: logs an outfit as worn today with its social context (occasion, audience, location), bumps the pieces' wear counts, and reports whether that audience has already seen this look. Same-day dedup (audit M4, tightened by L6): a piece already counted as worn today keeps its counts — and a wear in which NO piece would count any more records no new wear-log row at all (the original same-day log already holds the look and its audience, so Repeat Radar still warns from it).",
     request: z.object({
       ...authFields,
       itemIds: z.array(z.number().int().positive()).min(1).max(8),
@@ -5912,23 +6161,37 @@ export const Actions = {
             ? `Fresh look for ${args.audience} — they haven't seen this combination before. Logged.`
             : "Logged. Add who saw it next time and Repeat Radar can warn you before a repeat.",
       };
-      await db.insert(schema.wearLogs).values({
-        userId: userId, itemIds: JSON.stringify(itemIds),
-        occasion: args.occasion, audience: args.audience.trim(), location: args.location.trim(),
-        wornAt: new Date(),
-      });
+      /* Same-day dedup (audit M4/L6): count first, then decide what
+         to record. When every piece was already counted as worn
+         today there is nothing new to log — the old code still
+         inserted a wear-log row (and a feedback row) for a wear
+         that moved no count, so repeat history filled with
+         duplicates of a look already logged today. Now a fully
+         deduped wear records nothing and says so; the original
+         same-day log already holds the look and its audience. */
       const rows = await db.select().from(schema.wardrobeItems).where(eq(schema.wardrobeItems.userId, userId));
       let countedNow = 0;
       for (const r of rows) {
         if (!itemIds.includes(r.id)) continue;
         if (wornAlreadyToday(r.lastWornAt)) continue;
         countedNow += 1;
+      }
+      if (countedNow === 0) {
+        repeat.message = "Already counted today — these pieces were already logged as worn today, so their wear counts haven't moved and no duplicate wear-log row was recorded. The original log from today still holds the look and who saw it.";
+        ctx.invalidateQueries();
+        return { ok: true, repeat };
+      }
+      await db.insert(schema.wearLogs).values({
+        userId: userId, itemIds: JSON.stringify(itemIds),
+        occasion: args.occasion, audience: args.audience.trim(), location: args.location.trim(),
+        wornAt: new Date(),
+      });
+      for (const r of rows) {
+        if (!itemIds.includes(r.id)) continue;
+        if (wornAlreadyToday(r.lastWornAt)) continue;
         await db.update(schema.wardrobeItems)
           .set({ wornCount: r.wornCount + 1, wearsSinceWash: r.wearsSinceWash + 1, lastWornAt: new Date() })
           .where(eq(schema.wardrobeItems.id, r.id));
-      }
-      if (countedNow === 0) {
-        repeat.message = "Already counted today — these pieces were already logged as worn today, so their wear counts haven't moved. The radar has still noted the look and who saw it.";
       }
       await db.insert(schema.feedback).values({
         userId: userId, kind: "worn",
